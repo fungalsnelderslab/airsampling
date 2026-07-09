@@ -1,0 +1,105 @@
+---
+title: "sporewatch_landuse_2"
+author: "Natalie Holman"
+date: "2026-07-07"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+## Script from Land use drives drug resistance..., script_2_spatial_data_integration_fungalradar
+Load packages
+```{r}
+# List of required packages
+packages <- c("sf", "gstat", "stars", "ggplot2", "tidyverse", "terra", "tmap", "ncdf4", "raster")
+
+# Function to check, install (if needed), and load packages
+install_and_load <- function(pkg) {
+  if (!require(pkg, character.only = TRUE)) {
+    install.packages(pkg, dependencies = TRUE)
+    library(pkg, character.only = TRUE)
+  }
+}
+
+# Apply the function to each package
+lapply(packages, install_and_load)
+```
+
+#Loading and cleaning up data, generate Figure S1 (histogram of sample exposure times) 
+```{r}
+# read data
+Sporewatch362 <- read.csv("Sporewatch362.csv")
+#subset data to remove samples that had well over 300 or below 25 counts for RF estimations
+Sporewatch362 <- Sporewatch362[Sporewatch362$Note != "Exclude",]
+
+# add median spore CFUs per trap
+Sporewatch362 <- Sporewatch362 %>%
+  rowwise() %>%
+  mutate(median_CFU = median(c(Tot.ITR, Tot.VOR, Tot.CON)))
+
+#Make dates out of relevant variables in df:
+##Sporewatch361$Arrived..back.on  <- as.Date(Sporewatch361$Arrived..back.on , format = "%d/%m/%Y")
+Sporewatch362$Start.Sample  <- as.Date(Sporewatch362$Start.Sample , format = "%d/%m/%Y")
+Sporewatch362$End.Sample  <- as.Date(Sporewatch362$End.Sample , format = "%d/%m/%Y")
+
+# Normalise and round median CFU counts to 28 days exposure
+Sporewatch362$Days_exposed <- as.numeric(Sporewatch362$End.Sample - Sporewatch362$Start.Sample)
+
+Sporewatch362$norm_median_CFU <-round(Sporewatch362$median_CFU/(Sporewatch362$Days_exposed/28))
+
+#Plot histogram of days exposed for 
+hist(Sporewatch362$Days_exposed, main = "Histogram of number of days participants exposed the traps", xlab = "Days Exposed")
+
+#Plot histogram of median CFU count
+hist(Sporewatch362$norm_median_CFU, main = "Histogram of distribution of normalised CFU counts", xlab = "Normalised median CFU count (per 28 day exposure)")
+```
+Make summary table of the Irish population data (Table 1)
+```{r}
+Sporewatch360 <- Sporewatch362
+
+Population_summary <- data.frame(Sporewatch360$norm_median_CFU, Sporewatch360$Tot.VOR, Sporewatch360$RES.VOR, Sporewatch360$RF.VOR, Sporewatch360$Tot.ITR, Sporewatch360$RES.ITR,  Sporewatch360$RF.ITR)
+
+totals <- colSums(Population_summary, na.rm = TRUE) # ignore totals of resistance fractions here, ignore missing values 
+means <- colMeans(Population_summary, na.rm = TRUE)
+medians <- apply(Population_summary, 2, median, na.rm = TRUE)
+
+
+
+# Standard error = Standard deviation / sqrt(n)
+std_error.norm.median.CFU <- sd(Sporewatch360$norm_median_CFU, na.rm = TRUE) / sqrt(length(Sporewatch360$norm_median_CFU)) # Standard error = Standard deviation / sqrt(n)
+
+std_error.Tot.VOR <- sd(Sporewatch360$Tot.VOR, na.rm = TRUE) / sqrt(length(Sporewatch360$Tot.VOR))
+
+std_error.Res.VOR <- sd(Sporewatch360$RES.VOR, na.rm = TRUE) / sqrt(length(Sporewatch360$RES.VOR))
+
+std_error.RF.VOR <- sqrt(mean(Sporewatch360$RF.VOR, na.rm = TRUE) * (1 - mean(Sporewatch360$RF.VOR, na.rm = TRUE)) / length(Sporewatch360$Tot.VOR)) # SE proportions = sqrt(p*(1-p)/n)
+
+std_error.Tot.ITR <- sd(Sporewatch360$Tot.ITR, na.rm = TRUE) / sqrt(length(Sporewatch360$Tot.ITR))
+
+std_error.Res.ITR <- sd(Sporewatch360$RES.ITR, na.rm = TRUE) / sqrt(length(Sporewatch360$RES.ITR))
+
+std_error.RF.ITR <- sqrt(mean(Sporewatch360$RF.ITR, na.rm = TRUE) * (1 - mean(Sporewatch360$RF.ITR, na.rm = TRUE)) / length(Sporewatch360$Tot.ITR)) 
+
+std_errors <- c(std_error.norm.median.CFU, std_error.Tot.VOR, std_error.Res.VOR, std_error.RF.VOR, std_error.Tot.ITR, std_error.Res.ITR, std_error.RF.ITR)
+
+
+
+# Create the summary table
+summary_table <- data.frame(Totals = totals, Mean_per_Sample = means,  Standard_Error = std_errors, Median_of_dataset = medians)
+
+rownames(summary_table) <- c(
+  "Normalized median CFU per trap",
+  "Voriconazole screened CFU",
+  "Voriconazole resistant CFU",
+  "Voriconazole resistance fraction",
+  "Itraconazole screen CFU",
+  "Itraconazole resistant CFU",
+  "Itraconazole resistance fraction"
+)
+
+summary_table_rounded <- round(summary_table, 2)
+
+# Print the summary table
+print(summary_table_rounded)
+```

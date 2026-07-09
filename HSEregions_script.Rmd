@@ -1,0 +1,78 @@
+---
+title: "HSE region data"
+author: "Natalie Holman"
+date: "2026-07-08"
+output: html_document
+---
+##Assign HSE regions to each location
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+library(sf)
+library(dplyr)
+HSE_regions <- st_read("C:/Users/natal/OneDrive/Documents/HSE_regions.geojson")
+names(HSE_regions)
+head(HSE_regions)
+plot(HSE_regions["HR_operational_name"])
+HSE_regions$HR_operational_name
+```
+```{r}
+Sporewatch362 <- read.csv("Sporewatch362.csv")
+Sporewatch362 <- Sporewatch362[Sporewatch362$Note != "Exclude",]
+Sporewatch362_coords <- Sporewatch362 %>%
+  filter(!is.na(long), !is.na(lat))
+
+Sporewatch362_points <- st_as_sf(
+  Sporewatch362_coords,
+  coords = c("long", "lat"),
+  crs = 4326
+)
+
+Sporewatch362_HSE <- st_join(
+  Sporewatch362_points,
+  HSE_regions[, c("HR_operational_name")],
+  join = st_within
+)
+```
+```{r}
+#convert to 
+HSE_regions_2157 <- st_transform(HSE_regions, 2157)
+Sporewatch362_points_2157 <- st_transform(Sporewatch362_points, 2157)
+
+Sporewatch362_HSE <- st_join(
+  Sporewatch362_points_2157,
+  HSE_regions_2157[, c("HR_operational_name")],
+  join = st_within
+)
+
+table(Sporewatch362_HSE$HR_operational_name, useNA = "ifany")
+
+# identify na data points 
+Sporewatch362_HSE %>%
+  filter(is.na(HR_operational_name))
+
+missing_HSE <- Sporewatch362_HSE %>%
+  filter(is.na(HR_operational_name)) %>%
+  st_transform(4326)
+
+st_coordinates(missing_HSE)
+
+#remove na data points 
+Sporewatch362_HSE_clean <- Sporewatch362_HSE %>%
+  filter(!is.na(HR_operational_name))
+
+#convert back to dataframe
+Sporewatch362_HSE_df <- as.data.frame(Sporewatch362_HSE)
+
+Sporewatch362_export <- sf::st_drop_geometry(Sporewatch362_HSE)
+
+write.csv(
+  Sporewatch362_export,
+  "Sporewatch362_HSE.csv",
+  row.names = FALSE
+)
+
+
+```
