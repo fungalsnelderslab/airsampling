@@ -1,0 +1,1485 @@
+---
+title: "sporewatch_landuse_4"
+author: "Natalie Holman"
+date: "2026-07-16"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+#Load required packages
+```{r}
+packages <- c(
+  "sf",          # For spatial objects
+  "glmmTMB",     # For beta-binomial models
+  "MuMIn",       # For model selection
+  "ggplot2",     # For plotting
+  "tmap",        # For polygon of the Netherlands
+  "gstat",       # For geostatistical analyses
+  "MASS",        # For stepwise model selection
+  "stars",       # For converting coordinate systems
+  "tidyverse",   # For data manipulation
+  "terra",       # For making spatial raster
+  "grid",        # For gridded plotting
+  "gridExtra",   # For arranging plots
+  "performance", # For checking model VIFs
+  "svglite",      # For generating SVG files
+  "systemfonts"
+)
+
+# Function to check, install (if needed), and load packages
+install_and_load <- function(pkg) {
+  if (!require(pkg, character.only = TRUE)) {
+    install.packages(pkg, dependencies = TRUE)
+    library(pkg, character.only = TRUE)
+  }
+}
+
+# Apply the function to each package
+lapply(packages, install_and_load)
+```
+# Load sf object schimmelradar data
+```{r}
+load("Sporewatch360spat_focal2.RData")
+```
+
+#How many samples are negative for the different types of phenotypic resistance?
+```{r}
+Sporewatch360spat_focal2$RF.ITR
+Sporewatch360spat_focal2$RF.VOR
+
+# Count zeros in each column
+num_zeros_RF_VOR <- sum(Sporewatch360spat_focal2$RF.VOR == 0, na.rm = TRUE)
+num_zeros_RF_ITR <- sum(Sporewatch360spat_focal2$RF.ITR == 0, na.rm = TRUE)
+
+# Count rows where both columns are zero
+num_both_zero <- sum(Sporewatch360spat_focal2$RF.VOR == 0 & Sporewatch360spat_focal2$RF.ITR == 0, na.rm = TRUE)
+```
+#Generate spatial polygon data frame of Ireland for use in plotting
+```{r}
+# Use HSE regions instead of Dutch provinces
+HSE_regions <- st_read("HSE_Regions.geojson")
+HSEregionsIE2 <- HSE_regions
+
+# Geographic coordinates (WGS84)
+HSEregionsIE_wgs84_2 <- st_transform(HSEregionsIE2, crs = 4326)
+
+# Irish projected coordinate system
+HSEregionsIE_irish2 <- st_transform(HSEregionsIE2, crs = 3035)
+```
+#Model selection for spatial Itraconazole resistance land-use model (Tables S6 and S7)
+```{r}
+variable_names <- c("waterIEfra2", "urbanIEfra2", "vegetationIEfra2", "wetlandIEfra2", "baregroundIEfra2", "arableIEfra2", "orchardIEfra2", "mixedagIEfra2", "distance_sea2") 
+
+# Create one complete-case dataset for use in every model
+required_variables <- c("RES.ITR", "Tot.ITR", variable_names)
+
+Sporewatch360spat_focal2_scaled <- as.data.frame(Sporewatch360spat_focal2)
+
+Sporewatch360spat_focal2_scaled <- Sporewatch360spat_focal2_scaled[
+  complete.cases(Sporewatch360spat_focal2_scaled[, required_variables]),
+]
+
+# Standardise all predictor variables to improve numerical stability
+Sporewatch360spat_focal2_scaled[, variable_names] <- lapply(
+  Sporewatch360spat_focal2_scaled[, variable_names],
+  function(x) as.numeric(scale(x))
+)
+
+analysis_n <- nrow(Sporewatch360spat_focal2_scaled)
+
+# Prevent individual models from silently dropping observations
+old_na_action <- getOption("na.action")
+options(na.action = "na.fail")
+
+cat("Number of observations used in every model:", analysis_n, "\n")
+
+num_vars <- length(variable_names)
+best_aic <- Inf  # Initialize with a large value
+best_model_ITRRES_naive <- NULL
+best_model_ITRRES_naive_object <- NULL
+model_counter <- 0  # Initialize counter for number of models run
+
+# Initialize an empty DataFrame to store all models
+saved_models_ITRRES_naive_df <- data.frame(Model = character(), AIC = numeric(), stringsAsFactors = FALSE)
+
+
+for (i in 1:num_vars) {
+  subsets <- combn(num_vars, i)
+  for (j in 1:ncol(subsets)) {
+    predictors <- variable_names[subsets[, j]]
+    predictor_string <- paste(predictors, collapse = " + ")
+    formula <- as.formula(paste("cbind(RES.ITR, Tot.ITR - RES.ITR) ~", 
+                                 predictor_string))
+    # Fit model with fixed dispersion and no zero-inflation
+    model <- glmmTMB(formula, 
+                     family = betabinomial(), 
+                     dispformula = ~1, 
+                     ziformula = ~0, 
+                     data = Sporewatch360spat_focal2_scaled)
+    
+    aic <- AIC(model)
+    
+    if (is.na(aic) || !is.finite(aic)) {
+    next
+    }
+    
+    if (aic < best_aic) {
+        best_aic <- aic
+        best_model_ITRRES_naive <- formula
+        best_model_ITRRES_naive_object <- model
+    }
+
+    
+    # Store all models in the DataFrame
+    saved_models_ITRRES_naive_df <- rbind(saved_models_ITRRES_naive_df, 
+                              data.frame(Model = predictor_string, AIC = aic))
+    
+    # Increment model counter
+    model_counter <- model_counter + 1
+    
+    # Print progress (model combination number and its AIC)
+    cat("Tested model:", model_counter, "AIC:", aic, "with predictors:", predictors, "\n")
+  }
+}
+
+# Print the best model formula and AIC value
+cat("Best AIC:", best_aic, "\n")
+cat("Best model:", paste(deparse(best_model_ITRRES_naive), collapse = ""), "\n")
+
+
+# Filter the DataFrame to keep only models with AIC <= best AIC + 2
+qualified_models_ITRES_naive_df <- saved_models_ITRRES_naive_df[saved_models_ITRRES_naive_df$AIC <= best_aic + 2, ]
+
+write.csv(qualified_models_ITRES_naive_df,"qualified_models_ITRRES_naive_df.csv", row.names = FALSE)
+qualified_models_ITRRES_naive_df_cleaned <- read.csv("qualified_models_ITRRES_naive_df.csv")
+
+
+# Initialize a list to store the actual model objects of qualified models
+qualified_model_ITRRES_naive_df_list <- list()
+
+# Second loop: Generate only the qualified models
+for (i in 1:nrow(qualified_models_ITRRES_naive_df_cleaned)) {
+
+  predictor_string <- qualified_models_ITRRES_naive_df_cleaned$Model[i]
+  # Remove leading ~ 
+  predictor_string <- sub("^\\s*~\\s*", "", predictor_string)
+  # Use 1 for an intercept-only model if the string is empty
+  if (is.na(predictor_string) || trimws(predictor_string) == "") {
+    predictor_string <- "1"
+  }
+  # Recreate the model formula
+  model_formula <- as.formula(paste("cbind(RES.ITR, Tot.ITR - RES.ITR) ~",predictor_string))
+  # Fit the qualified model
+  model <- glmmTMB(model_formula,family = betabinomial(),dispformula = ~1,ziformula = ~0,data = Sporewatch360spat_focal2_scaled)
+
+  # Store the qualified model in the list
+  qualified_model_ITRRES_naive_df_list[[i]] <- model
+}
+
+# Remove duplicate models based on their fixed-effect predictor names
+model_signatures <- vapply(qualified_model_ITRRES_naive_df_list,function(m) { paste(names(glmmTMB::fixef(m)$cond),collapse = " + ")},character(1))
+
+qualified_model_ITRRES_naive_unique <-qualified_model_ITRRES_naive_df_list[ !duplicated(model_signatures)]
+
+# Remove models that did not converge properly
+valid_models <- sapply(
+  qualified_model_ITRRES_naive_unique,
+  function(x) {
+
+    v <- tryCatch(
+      diag(vcov(x)$cond),
+      error = function(e) NA_real_
+    )
+
+    same_data <- nobs(x) == analysis_n
+    good_hessian <- isTRUE(x$sdr$pdHess)
+    good_vcov <- all(is.finite(v)) && all(v >= 0)
+
+    same_data && good_hessian && good_vcov
+  }
+)
+
+qualified_model_ITRRES_naive_valid <-qualified_model_ITRRES_naive_unique[valid_models]
+
+# Print any models removed by the convergence checks
+if (any(!valid_models)) {
+  cat("The following qualified models were removed due to numerical problems:\n")
+  print(qualified_models_ITRRES_naive_df_cleaned[!valid_models, ])
+}
+
+# generate averaged model
+AVGITRRESmodels_naive <- MuMIn::model.avg(qualified_model_ITRRES_naive_valid)
+
+Summary_AVGITRRESmodels_naive <- summary(AVGITRRESmodels_naive)
+
+# Generate output table of avaraged model model
+Sum_of_weights <- as.data.frame(Summary_AVGITRRESmodels_naive$sw)
+colnames(Sum_of_weights) <- "Sum of Weights"
+Conditional_summary_ITRRES_naive_model <- merge(Summary_AVGITRRESmodels_naive$coefmat.subset[,-2], Sum_of_weights, by = "row.names")
+Conditional_summary_ITRRES_naive_model <- Conditional_summary_ITRRES_naive_model[match(rownames(Summary_AVGITRRESmodels_naive$coefmat.subset[,]), Conditional_summary_ITRRES_naive_model$Row.names), ]
+Conditional_summary_ITRRES_naive_model[1,] <- c(as.character("Intercept"), Summary_AVGITRRESmodels_naive$coefmat.subset[1,-2], 1)
+
+Conditional_summary_ITRRES_naive_model <- Conditional_summary_ITRRES_naive_model[,-1]
+
+# Assign readable row names according to the coefficients actually present
+coefficient_names <- rownames(Summary_AVGITRRESmodels_naive$coefmat.subset)
+
+clean_coefficient_names <- sub("^cond\\((.*)\\)$", "\\1", coefficient_names)
+clean_coefficient_names[clean_coefficient_names == "(Int)"] <- "(Intercept)"
+
+readable_names <- c(
+  "(Intercept)" = "Intercept",
+  "waterIEfra2" = "Water",
+  "urbanIEfra2" = "Urban",
+  "vegetationIEfra2" = "Vegetation",
+  "wetlandIEfra2" = "Wetland",
+  "baregroundIEfra2" = "Bare Ground",
+  "arableIEfra2" = "Arable",
+  "orchardIEfra2" = "Orchard",
+  "mixedagIEfra2" = "Mixed Agriculture",
+  "distance_sea2" = "Distance to Sea"
+)
+
+new_row_names <- unname(readable_names[clean_coefficient_names])
+
+# Fall back to the cleaned coefficient name if no readable label is found
+new_row_names[is.na(new_row_names)] <- clean_coefficient_names[is.na(new_row_names)]
+
+rownames(Conditional_summary_ITRRES_naive_model) <- make.unique(new_row_names)
+
+#Turn dataframe numeric again
+Conditional_summary_ITRRES_naive_model[] <- lapply(Conditional_summary_ITRRES_naive_model, function(x) {
+  if (is.character(x)) as.numeric(x) else x
+})
+
+Output_summary_ITRRES_naive_model  <- signif(Conditional_summary_ITRRES_naive_model, digits = 3)
+
+# Check if the file already exists
+if(file.exists("Output_summary_ITRRES_naive_model.csv")) {
+  # If the file exists, remove it
+  file.remove("Output_summary_ITRRES_naive_model.csv")
+}
+write.csv(Output_summary_ITRRES_naive_model, "Output_summary_ITRRES_naive_model.csv", row.names = T, quote = F) # Table S6
+
+
+null_betamodelITRRES <- glmmTMB(cbind(RES.ITR, Tot.ITR - RES.ITR) ~ 1, family = betabinomial(), data = Sporewatch360spat_focal2_scaled, dispformula = ~1, ziformula = ~0)
+
+
+# use best fitting model for plotting prediction
+best_betamodelITRRES <- glmmTMB(best_model_ITRRES_naive, family = betabinomial(), data = Sporewatch360spat_focal2_scaled, dispformula = ~1, ziformula = ~0)
+check_collinearity(best_betamodelITRRES) #check VIFS
+
+Output_best_ITRRES_model <- as.data.frame(signif(summary(best_betamodelITRRES)$coefficients$cond, digits = 3))
+
+# Check if the file already exists
+if(file.exists("Output_best_ITRRES_model.csv")) {
+  # If the file exists, remove it
+  file.remove("Output_best_ITRRES_model.csv")
+}
+write.csv(Output_best_ITRRES_model, "Output_best_ITRRES_model.csv", row.names = T, quote = F) # Table S7
+
+```
+
+
+```{r}
+# Keep only the rows used in the itraconazole resistance models
+Sporewatch360spat_focal2_ITR_complete <-
+  Sporewatch360spat_focal2[
+    as.integer(rownames(Sporewatch360spat_focal2_scaled)),
+  ]
+
+# experimental variogram response residuals
+vg.NUll_ITR <- variogram(resid(null_betamodelITRRES, type = "response") ~ 1, Sporewatch360spat_focal2_ITR_complete, boundaries = 1:20 * 5e3)
+plot(vg.NUll_ITR, plot.numbers = T)
+
+vg.ITR <- variogram(resid(best_betamodelITRRES, type = "response") ~ 1, Sporewatch360spat_focal2_ITR_complete, boundaries = 1:20 * 5e3)
+plot(vg.ITR, plot.numbers = T)
+
+# Convert distance to kilometers
+vg.ITR$dist_km <- vg.ITR$dist / 1000
+vg.NUll_ITR$dist_km <- vg.NUll_ITR$dist / 1000
+
+max_range <- max(max(vg.ITR$dist_km), max(vg.NUll_ITR$dist_km))
+
+
+# Compute the overall range of the semi-variance values
+overall_range <- range(c(0, vg.ITR$gamma, vg.NUll_ITR$gamma))
+dev.off()
+# Create an empty plot with appropriate range
+plot(1, type = "n", xlim = c(0, max_range), ylim = overall_range,
+     xlab = "distance (km)", ylab = "Semi-variance")
+# Plot the points for the first variogram
+points(vg.ITR$dist_km, vg.ITR$gamma, col = "blue", pch = 16)
+text(vg.ITR$dist_km, vg.ITR$gamma, labels = vg.ITR$n, pos = 2, cex = 0.7, col = "blue")
+
+# Plot the points for the second variogram
+points(vg.NUll_ITR$dist_km, vg.NUll_ITR$gamma, col = "red", pch = 16)
+
+
+legend("bottomright", legend = c("Minimal AIC Model Residuals", "Null Model Residuals"),
+       col = c("blue", "red"), pch = 16, cex = 1,  
+       x.intersp = 1.5, y.intersp = 1.5, box.lwd = 2)
+# Save the plot as TIFF with DPI 300
+tiff("ITR_variogram_plot.tiff", width = 7, height = 7, units = "in", res = 300)
+dev.off()
+
+```
+Note on semivariogram:
+The numbers represent the number of pairwise distances per distance bin. The null model is included to visualize how the land use model reduces the residual semivariance through space. The semivariance is the variance between a subgroup of samples that are a certain distance apart, for example all samples that are 5-10 km apart. Here, there is no evidence of spatial correlation of the residuals for the land use model here and the independence assumption is reasonable. 
+
+
+#Predicting Itraconazole resistance through space and plotting the prediction (Figure 1H)
+```{r}
+Predictor_raster_IE2 <- rast("Predictor_raster_IE2.tif")
+str(Predictor_raster_IE2)
+
+Itraconazole_naive_RF_IE <- terra::predict(Predictor_raster_IE2, best_betamodelITRRES, filename = "Itraconazole_naive_RF_IE.tif", type = "response", overwrite = T)
+
+Itraconazole_naive_RF_IE <- rast("Itraconazole_naive_RF_IE.tif")
+# Change to standard coordinate system for familiarity readers
+
+Itraconazole_naive_RF_IE_df <- as.data.frame(Itraconazole_naive_RF_IE, xy = TRUE)
+
+custom_colors <- c("white", "darkblue") 
+
+# Define consistent breaks for both plots (true range: 0 to 0.25)
+true_breaks <- c(0, 0.02, 0.05, 0.1, 0.15)
+
+# Letter annotation
+letter_grob <- textGrob("H", x = 0.02, y = 0.98, 
+                        hjust = 1, vjust = 0, 
+                        gp = gpar(fontsize = 5, fontface = "bold"))
+
+hist(Itraconazole_naive_RF_IE_df$lyr1, main = "Distribution of predicted itraconazole resistance across Ireland",xlab = "Predicted probability of itraconazole resistance")
+Itraconazole_naive_RF_IE_df$capped_lyr1 <- pmin(Itraconazole_naive_RF_IE_df$lyr1, 0.15)
+
+# Create the plot
+Itraconazole_naive_resistance_fraction_IE <- ggplot(Itraconazole_naive_RF_IE_df, aes(x = x, y = y, fill = capped_lyr1)) +
+  geom_raster() +
+ # Apply custom white-to-blue gradient
+  scale_fill_gradientn(
+    name = "Resistance Fraction",
+    colors = custom_colors,
+    breaks = true_breaks,
+    labels = true_breaks,
+    limits = c(0, 0.15)  # Explicitly set range
+  ) +
+  guides(
+    fill = guide_colorbar(
+      barwidth = unit(0.15, "cm"),  
+      barheight = unit(2, "cm"),
+      direction = "vertical",
+      reverse = FALSE  # High values at the top
+    )
+  ) +
+  labs(
+    title = "Itraconazole Resistance",
+    x = "Easting (meters)",
+    y = "Northing (meters)"
+  ) +
+  scale_x_continuous(
+    breaks = seq(0, max(Itraconazole_naive_RF_IE_df$x), by = 50000)
+  ) +
+  scale_y_continuous(
+    breaks = seq(0, max(Itraconazole_naive_RF_IE_df$y), by = 50000)
+  ) +
+  theme(
+    plot.margin = margin(0, 0, 0, 0),
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    aspect.ratio = 1.25,  
+    plot.title = element_text(size = 5, face = "bold", hjust = 0.5),  
+    axis.title = element_blank(),  
+    axis.text = element_blank(),   
+    axis.ticks = element_blank(),
+    legend.title = element_text(size = 3.5),  
+    legend.text = element_text(size = 2.5),    
+    legend.box.margin = margin(0, 0, 0, 0),  
+    legend.spacing.y = unit(0.05, 'cm'),      
+    legend.spacing.x = unit(0.05, 'cm'),
+    #legend.position = "none",  # Remove the legend   
+     panel.background = element_rect(fill = "white", color = NA),  # White panel background
+    plot.background = element_rect(fill = "white", color = NA)  # White plot background
+  ) +
+  annotation_custom(grob = letter_grob)
+
+# Display the plot
+Itraconazole_naive_resistance_fraction_IE
+
+
+# Save the plot without legend
+ggsave("Itraconazole_resistance_fraction_no_legend.jpeg",
+       plot = Itraconazole_naive_resistance_fraction_IE,
+       width = 3,  # Main plot width
+       height = 4, # Height adjusted for aspect ratio
+       dpi = 600)
+
+ggsave("Itraconazole_naive_resistance_fraction_IE.eps", plot = Itraconazole_naive_resistance_fraction_IE, width = 7, height = 7, dpi = 300)
+
+```
+
+# cross validation of itraconazole resistance fraction model
+```{r}
+# 5(k)-fold cross-validation
+
+set.seed(123) # make reproducible
+
+res <- c()
+
+
+idx <- sample(1:nrow(Sporewatch360spat_focal2_scaled))
+
+folds <- split(
+  idx,
+  rep(1:5, length.out = length(idx))
+)
+
+for(i in 1:5){
+
+ 
+
+  ids <- folds[[i]]
+
+ 
+
+  train <- as.data.frame(Sporewatch360spat_focal2_scaled)[-ids,]
+
+ 
+
+  test  <- as.data.frame(Sporewatch360spat_focal2_scaled)[ids,]
+
+ 
+
+  mdl <- glmmTMB(cbind(RES.ITR, Tot.ITR - RES.ITR) ~ 1,
+
+             family = betabinomial(),
+
+             data = train)
+
+ 
+
+  prd <- predict(mdl, test, type="response")
+
+ 
+
+res <- c(res, test$RF.ITR - prd)
+
+ 
+
+}
+
+min(res) 
+max(res)
+
+ME    <- mean(res)
+
+MAE   <- mean(abs(res))
+
+five_fold_NULL_RMSE_ITRRES  <- sqrt(mean(res^2))
+
+
+ME #0.004
+MAE #0.07
+five_fold_NULL_RMSE_ITRRES  #0.09
+```
+#cross validation of itraconazole resistance fraction model
+```{r}
+# 5(k)-fold cross-validation
+
+set.seed(123) # make reproducible
+
+res <- c()
+
+
+idx <- sample(1:nrow(Sporewatch360spat_focal2_scaled))
+
+folds <- split(
+  idx,
+  rep(1:5, length.out = length(idx))
+)
+
+
+for(i in 1:5){
+
+ 
+
+  ids <- folds[[i]]
+
+ 
+
+  train <- as.data.frame(Sporewatch360spat_focal2_scaled)[-ids,]
+
+ 
+
+  test  <- as.data.frame(Sporewatch360spat_focal2_scaled)[ids,]
+
+ 
+
+  mdl <- glmmTMB(cbind(RES.ITR, Tot.ITR - RES.ITR) ~ urbanIEfra2 + arableIEfra2 +  
+    distance_sea2,
+
+             family = betabinomial(),
+
+             data = train)
+
+
+
+  prd <- predict(mdl, test, type="response")
+
+ 
+
+res <- c(res, test$RF.ITR - prd)
+
+ 
+
+}
+
+min(res) 
+max(res)
+
+ME    <- mean(res)
+
+MAE   <- mean(abs(res))
+
+five_fold_RMSE_ITRRES  <- sqrt(mean(res^2))
+
+ME #0.004
+MAE #0.067
+five_fold_RMSE_ITRRES #0.088
+```
+
+
+#Model selection for spatial Voriconaozle resistance land-use model (Tables S8 and S9)
+```{r}
+# fit null betabinomial model
+null_betamodelVORRES_naive <- glmmTMB(cbind(RES.VOR, Tot.VOR - RES.VOR) ~ 1, family = betabinomial, data = as.data.frame(Sporewatch360spat_focal2))
+summary(null_betamodelVORRES_naive)
+
+Sporewatch360spat_focal2.df <- as.data.frame(Sporewatch360spat_focal2)
+
+variable_names <- c("waterIEfra2", "urbanIEfra2", "vegetationIEfra2", "wetlandIEfra2", "baregroundIEfra2", "arableIEfra2", "orchardIEfra2", "mixedagIEfra2", "distance_sea2") 
+
+num_vars <- length(variable_names)
+best_aic <- Inf  # Initialize with a large value
+best_model_VORRES_naive <- NULL
+model_counter <- 0  # Initialize counter for number of models run
+
+# Initialize an empty DataFrame to store all models
+saved_models_VORRES_naive_df <- data.frame(Model = character(), AIC = numeric(), stringsAsFactors = FALSE)
+
+
+for (i in 1:num_vars) {
+  subsets <- combn(num_vars, i)
+  for (j in 1:ncol(subsets)) {
+    predictors <- variable_names[subsets[, j]]
+    formula <- as.formula(paste("cbind(RES.VOR, Tot.VOR - RES.VOR) ~", 
+                                 paste(predictors, collapse = " + ")))
+    # Fit model with fixed dispersion and no zero-inflation
+    model <- glmmTMB(formula, 
+                     family = betabinomial(), 
+                     dispformula = ~1, 
+                     ziformula = ~0, 
+                     data = Sporewatch360spat_focal2.df)
+    
+    aic <- AIC(model)
+    
+    if (aic < best_aic) {
+        best_aic <- aic
+        best_model_VORRES_naive <- formula
+    }
+
+    # Store all models in the DataFrame
+    saved_models_VORRES_naive_df <- rbind(saved_models_VORRES_naive_df, 
+                              data.frame(Model = paste(formula), AIC = aic))
+
+    
+    # Increment model counter
+    model_counter <- model_counter + 1
+    
+    # Print progress (model combination number and its AIC)
+    cat("Tested model:", model_counter, "AIC:", aic, "with predictors:", predictors, "\n")
+  }
+}
+
+
+# Second loop: Generate only the qualified models
+for (i in 1:nrow(qualified_models_ITRRES_naive_df_cleaned)) {
+
+  predictor_string <- qualified_models_ITRRES_naive_df_cleaned$Model[i]
+  # Remove leading ~ 
+  predictor_string <- sub("^\\s*~\\s*", "", predictor_string)
+  # Use 1 for an intercept-only model if the string is empty
+  if (is.na(predictor_string) || trimws(predictor_string) == "") {
+    predictor_string <- "1"
+  }
+  # Recreate the model formula
+  model_formula <- as.formula(paste("cbind(RES.ITR, Tot.ITR - RES.ITR) ~",predictor_string))
+  # Fit the qualified model
+  model <- glmmTMB(model_formula,family = betabinomial(),dispformula = ~1,ziformula = ~0,data = Sporewatch360spat_focal2)
+
+  # Store the qualified model in the list
+  qualified_model_ITRRES_naive_df_list[[i]] <- model
+}
+
+# Remove duplicate models based on their fixed-effect predictor names
+model_signatures <- vapply(qualified_model_ITRRES_naive_df_list,function(m) { paste(names(glmmTMB::fixef(m)$cond),collapse = " + ")},character(1))
+
+qualified_model_ITRRES_naive_unique <-qualified_model_ITRRES_naive_df_list[ !duplicated(model_signatures)]
+
+# Remove models that did not converge properly
+valid_models <- vapply(qualified_model_ITRRES_naive_unique,function(m) {isTRUE(m$sdr$pdHess) && m$fit$convergence == 0},logical(1))
+
+qualified_model_ITRRES_naive_valid <-qualified_model_ITRRES_naive_unique[valid_models]
+
+# Check how many models remain
+length(qualified_model_ITRRES_naive_valid)
+
+# Print the best model formula and AIC value
+cat("Best model found:\n")
+print(best_model_VORRES_naive)
+cat("Best AIC:", best_aic, "\n")
+
+# Filter the DataFrame to keep only models with AIC <= best AIC + 2
+qualified_models_VORRES_naive_df <- saved_models_VORRES_naive_df[saved_models_VORRES_naive_df$AIC <= best_aic + 2, ]
+View
+View(qualified_models_VORRES_naive_df)
+
+write.csv(qualified_models_VORRES_naive_df,"qualified_models_VORRES_naive_df.csv", row.names = FALSE)
+qualified_models_VORRES_naive_df <- read.csv("qualified_models_VORRES_naive_df.csv")
+
+
+# Initialize a list to store the actual model objects of qualified models
+qualified_model_VORRES_naive_df_list <- list()
+
+# Second loop: Generate only the qualified models
+for (i in 1:nrow(qualified_models_VORRES_naive_df)) {
+  predictor_string <- qualified_models_VORRES_naive_df$Model[i]
+  # Remove leading ~ 
+  predictor_string <- sub("^\\s*~\\s*", "", predictor_string)
+  # Use 1 for an intercept-only model if the string is empty
+  if (is.na(predictor_string) || trimws(predictor_string) == "") {
+    predictor_string <- "1"
+  }
+    # Recreate the model formula 
+    model_formula <- as.formula(paste("cbind(RES.VOR, Tot.VOR - RES.VOR) ~",predictor_string))
+    # Fit the qualified model 
+    model <- glmmTMB(model_formula, family = betabinomial(), dispformula = ~1, ziformula = ~0, data = Sporewatch360spat_focal2)
+    
+    # Store the qualified model in the list
+    qualified_model_VORRES_naive_df_list[[i]] <- model
+}
+
+# Remove duplicate models based on their fixed-effect predictor names
+model_signatures <- vapply(qualified_model_VORRES_naive_df_list,function(m) {paste( names(glmmTMB::fixef(m)$cond),collapse = " + ")},character(1)
+)
+
+qualified_model_VORRES_naive_unique <-qualified_model_VORRES_naive_df_list [!duplicated(model_signatures)]
+
+# Remove models that did not converge properly
+valid_models <- vapply(qualified_model_VORRES_naive_unique,function(m) {isTRUE(m$sdr$pdHess) && m$fit$convergence == 0},logical(1))
+
+qualified_model_VORRES_naive_valid <-qualified_model_VORRES_naive_unique[valid_models]
+
+# Check how many valid unique models remain
+length(qualified_model_VORRES_naive_valid)
+
+# Generate averaged model using only valid, unique VOR models
+AVGVORRESmodels_naive <- MuMIn::model.avg(qualified_model_VORRES_naive_valid)
+
+# Generate summary table
+Summary_AVGVORRESmodels_naive <- summary(AVGVORRESmodels_naive)
+Summary_AVGVORRESmodels_naive
+
+Sum_of_weights <- as.data.frame(Summary_AVGVORRESmodels_naive$sw)
+colnames(Sum_of_weights) <- "Sum of Weights"
+Conditional_summary_VORRES_naive_model <- merge(Summary_AVGVORRESmodels_naive$coefmat.subset[,-2], Sum_of_weights, by = "row.names")
+Conditional_summary_VORRES_naive_model <- Conditional_summary_VORRES_naive_model[match(rownames(Summary_AVGVORRESmodels_naive$coefmat.subset[,]), Conditional_summary_VORRES_naive_model$Row.names), ]
+Conditional_summary_VORRES_naive_model[1,] <- c(as.character("Intercept"), Summary_AVGVORRESmodels_naive$coefmat.subset[1,-2], 1)
+
+Conditional_summary_VORRES_naive_model <- Conditional_summary_VORRES_naive_model[,-1]
+rownames(Conditional_summary_VORRES_naive_model) <- c("Intercept", "Water", "Arable", "Distance to sea", "Bare ground", "Vegetation", "Orchard", "Mixed Agriculture", "Urban" , "Wetland") 
+
+#Turn dataframe numeric again
+Conditional_summary_VORRES_naive_model[] <- lapply(Conditional_summary_VORRES_naive_model, function(x) {
+  if (is.character(x)) as.numeric(x) else x
+})
+
+Output_summary_VORRES_naive_model  <- signif(Conditional_summary_VORRES_naive_model, digits = 3)
+
+# Check if the file already exists
+if(file.exists("Output_summary_VORRES_naive_model.csv")) {
+  # If the file exists, remove it
+  file.remove("Output_summary_VORRES_naive_model.csv")
+}
+write.csv(Output_summary_VORRES_naive_model, "Output_summary_VORRES_naive_model.csv", row.names = T, quote = F) # Table S8
+
+
+best_betamodelVORRES <- glmmTMB(cbind(RES.VOR, Tot.VOR - RES.VOR) ~ waterIEfra2 + arableIEfra2 + 
+    distance_sea2, family = betabinomial, data = Sporewatch360spat_focal2.df, dispformula = ~1, ziformula = ~0)
+summary(best_betamodelVORRES)
+check_collinearity(best_betamodelVORRES) #check VIFS
+
+#Generate and export summary table best VORRES model (LGN + Onions)
+Output_best_VORRES_naive_model <- as.data.frame(signif(summary(best_betamodelVORRES)$ coefficients$cond, digits = 3))
+
+# Check if the file already exists
+if(file.exists("Output_best_VORRES_naive_model.csv")) {
+  # If the file exists, remove it
+  file.remove("Output_best_VORRES_naive_model.csv")
+}
+write.csv(Output_best_VORRES_naive_model, "Output_best_VORRES_naive_model.csv", row.names = T, quote = F) # Table S9
+```
+
+
+```{r}
+variable_names <- c("waterIEfra2", "urbanIEfra2", "vegetationIEfra2", "wetlandIEfra2", "baregroundIEfra2", "arableIEfra2", "orchardIEfra2", "mixedagIEfra2", "distance_sea2") 
+
+# Create one complete-case dataset for use in every model
+required_variables <- c("RES.VOR", "Tot.VOR", variable_names)
+
+Sporewatch360spat_focal2_scaled <- as.data.frame(Sporewatch360spat_focal2)
+
+Sporewatch360spat_focal2_scaled <- Sporewatch360spat_focal2_scaled[
+  complete.cases(Sporewatch360spat_focal2_scaled[, required_variables]),
+]
+
+# Standardise all predictor variables to improve numerical stability
+Sporewatch360spat_focal2_scaled[, variable_names] <- lapply(
+  Sporewatch360spat_focal2_scaled[, variable_names],
+  function(x) as.numeric(scale(x))
+)
+
+analysis_n <- nrow(Sporewatch360spat_focal2_scaled)
+
+# Prevent individual models from silently dropping observations
+old_na_action <- getOption("na.action")
+options(na.action = "na.fail")
+
+cat("Number of observations used in every model:", analysis_n, "\n")
+
+num_vars <- length(variable_names)
+best_aic <- Inf  # Initialize with a large value
+best_model_VORRES_naive <- NULL
+best_model_VORRES_naive_object <- NULL
+model_counter <- 0  # Initialize counter for number of models run
+
+# Initialize an empty DataFrame to store all models
+saved_models_VORRES_naive_df <- data.frame(Model = character(), AIC = numeric(), stringsAsFactors = FALSE)
+
+
+for (i in 1:num_vars) {
+  subsets <- combn(num_vars, i)
+  for (j in 1:ncol(subsets)) {
+    predictors <- variable_names[subsets[, j]]
+    predictor_string <- paste(predictors, collapse = " + ")
+    formula <- as.formula(paste("cbind(RES.VOR, Tot.VOR - RES.VOR) ~", 
+                                 predictor_string))
+    # Fit model with fixed dispersion and no zero-inflation
+    model <- glmmTMB(formula, 
+                     family = betabinomial(), 
+                     dispformula = ~1, 
+                     ziformula = ~0, 
+                     data = Sporewatch360spat_focal2_scaled)
+    
+    aic <- AIC(model)
+    
+    if (is.na(aic) || !is.finite(aic)) {
+    next
+    }
+    
+    if (aic < best_aic) {
+        best_aic <- aic
+        best_model_VORRES_naive <- formula
+        best_model_VORRES_naive_object <- model
+    }
+
+    
+    # Store all models in the DataFrame
+    saved_models_VORRES_naive_df <- rbind(saved_models_VORRES_naive_df, 
+                              data.frame(Model = predictor_string, AIC = aic))
+    
+    # Increment model counter
+    model_counter <- model_counter + 1
+    
+    # Print progress (model combination number and its AIC)
+    cat("Tested model:", model_counter, "AIC:", aic, "with predictors:", predictors, "\n")
+  }
+}
+
+# Print the best model formula and AIC value
+cat("Best AIC:", best_aic, "\n")
+cat("Best model:", paste(deparse(best_model_VORRES_naive), collapse = ""), "\n")
+
+
+# Filter the DataFrame to keep only models with AIC <= best AIC + 2
+qualified_models_VORRES_naive_df <- saved_models_VORRES_naive_df[saved_models_VORRES_naive_df$AIC <= best_aic + 2, ]
+
+write.csv(qualified_models_VORRES_naive_df,"qualified_models_VORRES_naive_df.csv", row.names = FALSE)
+qualified_models_VORRES_naive_df_cleaned <- read.csv("qualified_models_VORRES_naive_df.csv")
+
+
+# Initialize a list to store the actual model objects of qualified models
+qualified_model_VORRES_naive_df_list <- list()
+
+# Second loop: Generate only the qualified models
+for (i in 1:nrow(qualified_models_VORRES_naive_df_cleaned)) {
+
+  predictor_string <- qualified_models_VORRES_naive_df_cleaned$Model[i]
+  # Remove leading ~ 
+  predictor_string <- sub("^\\s*~\\s*", "", predictor_string)
+  # Use 1 for an intercept-only model if the string is empty
+  if (is.na(predictor_string) || trimws(predictor_string) == "") {
+    predictor_string <- "1"
+  }
+  # Recreate the model formula
+  model_formula <- as.formula(paste("cbind(RES.VOR, Tot.VOR - RES.VOR) ~",predictor_string))
+  # Fit the qualified model
+  model <- glmmTMB(model_formula,family = betabinomial(),dispformula = ~1,ziformula = ~0,data = Sporewatch360spat_focal2_scaled)
+
+  # Store the qualified model in the list
+  qualified_model_VORRES_naive_df_list[[i]] <- model
+}
+
+# Remove duplicate models based on their fixed-effect predictor names
+model_signatures <- vapply(qualified_model_VORRES_naive_df_list,function(m) { paste(names(glmmTMB::fixef(m)$cond),collapse = " + ")},character(1))
+
+qualified_model_VORRES_naive_unique <-qualified_model_VORRES_naive_df_list[ !duplicated(model_signatures)]
+
+# Remove models that did not converge properly
+valid_models <- sapply(
+  qualified_model_VORRES_naive_unique,
+  function(x) {
+
+    v <- tryCatch(
+      diag(vcov(x)$cond),
+      error = function(e) NA_real_
+    )
+
+    same_data <- nobs(x) == analysis_n
+    good_hessian <- isTRUE(x$sdr$pdHess)
+    good_vcov <- all(is.finite(v)) && all(v >= 0)
+
+    same_data && good_hessian && good_vcov
+  }
+)
+
+qualified_model_VORRES_naive_valid <-qualified_model_VORRES_naive_unique[valid_models]
+
+# Print any models removed by the convergence checks
+if (any(!valid_models)) {
+  cat("The following qualified models were removed due to numerical problems:\n")
+  print(qualified_models_VORRES_naive_df_cleaned[!valid_models, ])
+}
+
+# generate averaged model
+AVGVORRESmodels_naive <- MuMIn::model.avg(qualified_model_VORRES_naive_valid)
+
+Summary_AVGVORRESmodels_naive <- summary(AVGVORRESmodels_naive)
+
+# Generate output table of avaraged model model
+Sum_of_weights <- as.data.frame(Summary_AVGVORRESmodels_naive$sw)
+colnames(Sum_of_weights) <- "Sum of Weights"
+Conditional_summary_VORRES_naive_model <- merge(Summary_AVGVORRESmodels_naive$coefmat.subset[,-2], Sum_of_weights, by = "row.names")
+Conditional_summary_VORRES_naive_model <- Conditional_summary_VORRES_naive_model[match(rownames(Summary_AVGVORRESmodels_naive$coefmat.subset[,]), Conditional_summary_VORRES_naive_model$Row.names), ]
+Conditional_summary_VORRES_naive_model[1,] <- c(as.character("Intercept"), Summary_AVGVORRESmodels_naive$coefmat.subset[1,-2], 1)
+
+Conditional_summary_VORRES_naive_model <- Conditional_summary_VORRES_naive_model[,-1]
+
+# Assign readable row names according to the coefficients actually present
+coefficient_names <- rownames(Summary_AVGVORRESmodels_naive$coefmat.subset)
+
+clean_coefficient_names <- sub("^cond\\((.*)\\)$", "\\1", coefficient_names)
+clean_coefficient_names[clean_coefficient_names == "(Int)"] <- "(Intercept)"
+
+readable_names <- c(
+  "(Intercept)" = "Intercept",
+  "waterIEfra2" = "Water",
+  "urbanIEfra2" = "Urban",
+  "vegetationIEfra2" = "Vegetation",
+  "wetlandIEfra2" = "Wetland",
+  "baregroundIEfra2" = "Bare Ground",
+  "arableIEfra2" = "Arable",
+  "orchardIEfra2" = "Orchard",
+  "mixedagIEfra2" = "Mixed Agriculture",
+  "distance_sea2" = "Distance to Sea"
+)
+
+new_row_names <- unname(readable_names[clean_coefficient_names])
+
+# Fall back to the cleaned coefficient name if no readable label is found
+new_row_names[is.na(new_row_names)] <- clean_coefficient_names[is.na(new_row_names)]
+
+rownames(Conditional_summary_VORRES_naive_model) <- make.unique(new_row_names)
+
+#Turn dataframe numeric again
+Conditional_summary_VORRES_naive_model[] <- lapply(Conditional_summary_VORRES_naive_model, function(x) {
+  if (is.character(x)) as.numeric(x) else x
+})
+
+Output_summary_VORRES_naive_model  <- signif(Conditional_summary_VORRES_naive_model, digits = 3)
+
+# Check if the file already exists
+if(file.exists("Output_summary_VORRES_naive_model.csv")) {
+  # If the file exists, remove it
+  file.remove("Output_summary_VORRES_naive_model.csv")
+}
+write.csv(Output_summary_VORRES_naive_model, "Output_summary_VORRES_naive_model.csv", row.names = T, quote = F) # Table S8
+
+
+null_betamodelVORRES <- glmmTMB(cbind(RES.VOR, Tot.VOR - RES.VOR) ~ 1, family = betabinomial(), data = Sporewatch360spat_focal2_scaled, dispformula = ~1, ziformula = ~0)
+
+
+# use best fitting model for plotting prediction
+best_betamodelVORRES <- glmmTMB(best_model_VORRES_naive, family = betabinomial(), data = Sporewatch360spat_focal2_scaled, dispformula = ~1, ziformula = ~0)
+check_collinearity(best_betamodelVORRES) #check VIFS
+
+Output_best_VORRES_model <- as.data.frame(signif(summary(best_betamodelVORRES)$coefficients$cond, digits = 3))
+
+# Check if the file already exists
+if(file.exists("Output_best_VORRES_model.csv")) {
+  # If the file exists, remove it
+  file.remove("Output_best_VORRES_model.csv")
+}
+write.csv(Output_best_VORRES_model, "Output_best_VORRES_model.csv", row.names = T, quote = F) # Table S9
+```
+
+
+#Semivariogram of residuals of voriconazole resistance fraction
+```{r}
+# experimental variogram log transformed data; it is recommended using GLM if 
+# data are counts but let us first check this approach, which is quite common.
+VOR_null_resid <- resid(null_betamodelVORRES_naive,type = "response")
+VOR_variogram_complete <- !is.na(VOR_null_resid)
+
+vg.NULL_VOR <- variogram(VOR_null_resid[VOR_variogram_complete] ~ 1, Sporewatch360spat_focal2[VOR_variogram_complete, ],boundaries = 1:20 * 5e3)
+plot(vg.NULL_VOR, plot.numbers = TRUE)
+
+
+VOR_best_resid <- resid(best_betamodelVORRES,type = "response")
+VOR_best_variogram_complete <- !is.na(VOR_best_resid)
+
+vg.VOR <- variogram(VOR_best_resid[VOR_best_variogram_complete] ~ 1, Sporewatch360spat_focal2[VOR_best_variogram_complete, ],boundaries = 1:20 * 5e3)
+plot(vg.VOR, plot.numbers = FALSE)
+
+vg.VOR$dist_km <- vg.VOR$dist / 1000
+vg.NULL_VOR$dist_km <- vg.NULL_VOR$dist / 1000
+
+max_range <- max(max(vg.VOR$dist_km), max(vg.NULL_VOR$dist_km))
+
+
+# Compute the overall range of the semi-variance values
+overall_range <- range(c(0, vg.VOR$gamma, vg.NULL_VOR$gamma))
+dev.off()
+# Create an empty plot with appropriate range
+plot(1, type = "n", xlim = c(0, max_range), ylim = overall_range,
+     xlab = "Distance (km)", ylab = "Semi-variance", cex.main = 1)
+# Plot the points for the first variogram
+points(vg.VOR$dist_km, vg.VOR$gamma, col = "blue", pch = 16)
+text(vg.VOR$dist_km, vg.VOR$gamma, labels = vg.VOR$n, pos = 2, cex = 0.7, col = "blue")
+# Plot the points for the second variogram
+points(vg.NULL_VOR$dist_km, vg.NULL_VOR$gamma, col = "red", pch = 16)
+
+
+legend("bottomright", legend = c("Minimal AIC Model Residuals", "Null Model Residuals"),
+       col = c("blue", "red"), pch = 16, cex = 1,  
+       x.intersp = 1.5, y.intersp = 1.5, box.lwd = 2)
+# Save the plot as TIFF with DPI 300
+tiff("VOR_variogram_plot.tiff", width = 7, height = 7, units = "in", res = 300)
+dev.off()
+
+# There is no spatial structure in the unexplained variance and therefore we cannot fit a meaningful semivariogram model
+```
+
+
+
+#new variogram
+```{r}
+# Keep only the rows used in the VOR resistance models
+Sporewatch360spat_focal2_VOR_complete <-
+  Sporewatch360spat_focal2[
+    as.integer(rownames(Sporewatch360spat_focal2_scaled)),
+  ]
+
+# experimental variogram response residuals
+vg.NULL_VOR <- variogram(resid(null_betamodelVORRES, type = "response") ~ 1, Sporewatch360spat_focal2_VOR_complete, boundaries = 1:20 * 5e3)
+plot(vg.NULL_VOR, plot.numbers = T)
+
+vg.VOR <- variogram(resid(best_betamodelVORRES, type = "response") ~ 1, Sporewatch360spat_focal2_VOR_complete, boundaries = 1:20 * 5e3)
+plot(vg.VOR, plot.numbers = T)
+
+# Convert distance to kilometers
+vg.VOR$dist_km <- vg.VOR$dist / 1000
+vg.NULL_VOR$dist_km <- vg.NULL_VOR$dist / 1000
+
+max_range <- max(max(vg.VOR$dist_km), max(vg.NULL_VOR$dist_km))
+
+
+# Compute the overall range of the semi-variance values
+overall_range <- range(c(0, vg.VOR$gamma, vg.NULL_VOR$gamma))
+dev.off()
+# Create an empty plot with appropriate range
+plot(1, type = "n", xlim = c(0, max_range), ylim = overall_range,
+     xlab = "Distance (km)", ylab = "Semi-variance")
+# Plot the points for the first variogram
+points(vg.VOR$dist_km, vg.VOR$gamma, col = "blue", pch = 16)
+text(vg.VOR$dist_km, vg.VOR$gamma, labels = vg.VOR$n, pos = 2, cex = 0.7, col = "blue")
+
+# Plot the points for the second variogram
+points(vg.NULL_VOR$dist_km, vg.NULL_VOR$gamma, col = "red", pch = 16)
+
+
+legend("bottomright", legend = c("Minimal AIC Model Residuals", "Null Model Residuals"),
+       col = c("blue", "red"), pch = 16, cex = 1,  
+       x.intersp = 1.5, y.intersp = 1.5, box.lwd = 2)
+# Save the plot as TIFF with DPI 300
+tiff("VOR_variogram_plot.tiff", width = 7, height = 7, units = "in", res = 300)
+dev.off()
+
+```
+Note on semivariogram:
+The numbers represent the number of pairwise distances per distance bin. The null model is included to visualize how the land use model reduces the residual semivariance through space. The semivariance is the variance between a subgroup of samples that are a certain distance apart, for example all samples that are 5-10 km apart. Here, there is no evidence of spatial correlation of the residuals for the land use model here and the independence assumption is reasonable. 
+
+
+#Predicting Voriconazole resistance through space and plotting the prediction (Figure 1I)
+```{r}
+Predictor_raster_IE2 <- rast("Predictor_raster_IE2.tif")
+summary(best_betamodelVORRES)
+Voriconazole_naive_RF_IE <- terra::predict(Predictor_raster_IE2, best_betamodelVORRES, filename = "Voriconazole_naive_RF_IE.tif", type = "response", overwrite = T)
+
+Voriconazole_naive_RF_IE <- rast("Voriconazole_naive_RF_IE.tif")
+# convert to dataframe
+Voriconazole_naive_RF_IE_df <- as.data.frame(Voriconazole_naive_RF_IE, xy = TRUE)
+# Define meaningful breaks for the legend (true range: 0 to 0.25)
+true_breaks <- c(0, 0.02, 0.05, 0.1, 0.15)
+
+hist(Voriconazole_naive_RF_IE_df$lyr1, main = "Distribution of predicted voriconazole resistance across Ireland",xlab = "Predicted probability of voriconazole resistance")
+
+# Keep the values continuous
+Voriconazole_naive_RF_IE_df$lyr1_transformed <- Voriconazole_naive_RF_IE_df$lyr1
+
+str(Voriconazole_naive_RF_IE_df$lyr1)
+
+Voriconazole_naive_RF_IE_df$capped_lyr1 <- pmin(Voriconazole_naive_RF_IE_df$lyr1, 0.15)
+
+# Letter annotation
+letter_grob <- textGrob("I", x = 0.02, y = 0.98, 
+                        hjust = 1, vjust = 0, 
+                        gp = gpar(fontsize = 5, fontface = "bold"))
+
+# Updated plot with continuous scale
+Voriconazole_naive_resistance_fraction_IE <- ggplot(Voriconazole_naive_RF_IE_df, aes(x = x, y = y, fill = capped_lyr1)) +
+  geom_raster() +
+ # Apply custom white-to-blue gradient
+  scale_fill_gradientn(
+    name = "Fraction",
+    colors = custom_colors,
+    breaks = true_breaks,
+    labels = true_breaks,
+    limits = c(0, 0.15)  # Explicitly set range
+  ) +
+  guides(
+    fill = guide_colorbar(
+      barwidth = unit(0.15, "cm"),  
+      barheight = unit(2, "cm"),
+      direction = "vertical",
+      reverse = FALSE  
+    )
+  ) +
+  labs(
+    title = "Voriconazole Resistance",
+    x = "Easting (meters)",
+    y = "Northing (meters)"
+  ) +
+  scale_x_continuous(
+    breaks = seq(0, max(Voriconazole_naive_RF_IE_df$x), by = 50000)
+  ) +
+  scale_y_continuous(
+    breaks = seq(0, max(Voriconazole_naive_RF_IE_df$y), by = 50000)
+  ) +
+  theme(
+    plot.margin = margin(0, 0, 0, 0),
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    aspect.ratio = 1.25,  
+    plot.title = element_text(size = 5, face = "bold", hjust = 0.5),  
+    axis.title = element_blank(),  
+    axis.text = element_blank(),   
+    axis.ticks = element_blank(),
+    legend.title = element_text(size = 3.5),  
+    legend.text = element_text(size = 2.5),    
+    legend.box.margin = margin(0, 0, 0, 0),  
+    legend.spacing.y = unit(0.05, 'cm'),      
+    legend.spacing.x = unit(0.05, 'cm'),
+         panel.background = element_rect(fill = "white", color = NA),  # White panel background
+    plot.background = element_rect(fill = "white", color = NA)  # White plot background      
+)  +
+  annotation_custom(grob = letter_grob)
+
+# Display the plot
+Voriconazole_naive_resistance_fraction_IE
+
+# Save the plot without legend
+ggsave("Voriconazole_resistance_fraction_no_legend.jpeg",
+       plot = Voriconazole_naive_resistance_fraction_IE,
+       width = 3,  # Main plot width
+       height = 4, # Height adjusted for aspect ratio
+       dpi = 600)
+
+
+ggsave("Voriconazole_naive_resistance_fraction_IE_blackbg.pdf", plot = Voriconazole_naive_resistance_fraction_IE, width = 7, height = 7, dpi = 300)
+```
+
+#Cross validation of voriconazole resistance fraction nullmodel
+```{r}
+# 5(k)-fold cross-validation
+#remove NA values
+Sporewatch360spat_focal2_VOR <- Sporewatch360spat_focal2_scaled[
+  Sporewatch360spat_focal2_scaled$Tot.VOR > 0 &
+  !is.na(Sporewatch360spat_focal2_scaled$RF.VOR),
+]
+
+
+set.seed(123) # make reproducible
+
+res <- c()
+
+
+idx <- sample(1:nrow(Sporewatch360spat_focal2_VOR))
+
+folds <- split(
+  idx,
+  rep(1:5, length.out = length(idx))
+)
+
+
+for(i in 1:5){
+
+ 
+
+  ids <- folds[[i]]
+
+ 
+
+  train <- as.data.frame(Sporewatch360spat_focal2_VOR)[-ids,]
+
+ 
+
+  test  <- as.data.frame(Sporewatch360spat_focal2_VOR)[ids,]
+
+ 
+
+  mdl <- glmmTMB(cbind(RES.VOR, Tot.VOR - RES.VOR) ~ 1,
+
+             family = betabinomial(),
+
+             data = train)
+
+
+  prd <- predict(mdl, test, type="response")
+
+res <- c(res, test$RF.VOR - prd)
+
+ 
+}
+
+min(res) 
+max(res)
+
+ME    <- mean(res)
+
+MAE   <- mean(abs(res))
+
+five_fold_null_RMSE_VORRES  <- sqrt(mean(res^2))
+
+
+ME #0.00039
+MAE #0.07
+five_fold_null_RMSE_VORRES #0.1
+
+```
+
+#Cross validation of best voriconazole resistance fraction model
+```{r}
+# 5(k)-fold cross-validation
+
+set.seed(123) # make reproducible
+
+res <- c()
+
+
+idx <- sample(1:nrow(Sporewatch360spat_focal2_VOR))
+
+folds <- split(
+  idx,
+  rep(1:5, length.out = length(idx))
+)
+
+for(i in 1:5){
+
+ 
+
+  ids <- folds[[i]]
+
+ 
+
+  train <- as.data.frame(Sporewatch360spat_focal2_VOR)[-ids,]
+
+ 
+
+  test  <- as.data.frame(Sporewatch360spat_focal2_VOR)[ids,]
+
+ 
+
+  mdl <- glmmTMB(cbind(RES.VOR, Tot.VOR - RES.VOR) ~ waterIEfra2 + arableIEfra2 + 
+    distance_sea2,
+
+             family = betabinomial(),
+
+             data = train)
+
+ 
+
+  prd <- predict(mdl, test, type="response")
+
+ 
+
+res <- c(res, test$RF.VOR - prd)
+
+ 
+
+}
+
+min(res) 
+max(res)
+
+ME    <- mean(res)
+
+MAE   <- mean(abs(res))
+
+five_fold_RMSE_VORRES  <- sqrt(mean(res^2))
+
+
+ME #0.0027
+MAE #0.068
+five_fold_RMSE_VORRES #0.103
+```
+
+# Neutral map of all sample locations (Used in Figure 1F)
+```{r}
+#Set coordinates to Irish system for plotting
+Sporewatch360spat_focal2_3035 <- st_transform(Sporewatch360spat_focal2, crs = 3035)
+
+# Extract the new coordinates and update the longitude and latitude columns
+Sporewatch360spat_focal2_3035$long <- st_coordinates(Sporewatch360spat_focal2_3035)[, 1]  # X (eastings)
+Sporewatch360spat_focal2_3035$lat <- st_coordinates(Sporewatch360spat_focal2_3035)[, 2]   # Y (northings)
+
+
+Sample_points_IE_neutral <-  ggplot() + 
+  geom_sf(data = HSEregionsIE_irish2, fill = "white", linewidth = 0.2) +  # Reduced line width
+  coord_sf(datum = st_crs(28992)) +
+  geom_point(
+    data = as.data.frame(Sporewatch360spat_focal2_3035), 
+    aes(x = long, y = lat),  # Removed color aesthetic
+    color = "darkred",  # Black dots
+    size = 0.2  # Reduced point size
+  ) + 
+  labs(
+    x = NULL,  # Removed x-axis title
+    y = NULL   # Removed y-axis title
+  ) +
+  theme(
+    plot.margin = margin(0, 0, 0, 0),
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+     panel.background = element_rect(fill = "white", color = NA),  # Set panel background to white
+    plot.background = element_rect(fill = "white", color = NA),   # Set plot background to white
+    aspect.ratio = 1.25,  # Maintain aspect ratio
+    plot.title = element_blank(),  # Removed plot title
+    axis.title = element_blank(),  # Removed axis titles
+    axis.text = element_blank(),   # Removed axis text
+    axis.ticks = element_blank(),  # Removed axis ticks
+    legend.position = "none"       # Removed legend
+  )
+
+# Save the neutral map as a PDF
+ggsave("Sample_points_IE_neutral.svg", 
+       plot = Sample_points_IE_neutral, 
+       width = 2, height = 2, dpi = 600)
+
+```
+
+#Generate lollipop figure of voriconazole resistance summary model (Figure 3)
+```{r}
+str(Output_summary_VORRES_naive_model)
+Output_summary_VORRES_naive_model_lolly <- Output_summary_VORRES_naive_model[-1,]
+
+
+
+Output_summary_VORRES_naive_model_lolly$Variable <- rownames(Output_summary_VORRES_naive_model[-1,])
+
+# Add significance labels
+Output_summary_VORRES_naive_model_lolly$Significance <- ifelse(
+  Output_summary_VORRES_naive_model_lolly$`Pr(>|z|)` < 0.001, "***",
+  ifelse(Output_summary_VORRES_naive_model_lolly$`Pr(>|z|)` < 0.01, "**",
+         ifelse(Output_summary_VORRES_naive_model_lolly$`Pr(>|z|)` < 0.05, "*", ""))
+)
+
+Output_summary_VORRES_naive_model_lolly_sorted <- Output_summary_VORRES_naive_model_lolly[order(-Output_summary_VORRES_naive_model_lolly$Estimate), ]
+
+#identify large estimates for display purposes
+
+
+# Reorder Variable factor by Estimate in descending order
+Output_summary_VORRES_naive_model_lolly_sorted$Variable <- factor(
+  Output_summary_VORRES_naive_model_lolly_sorted$Variable,
+  levels = rev(Output_summary_VORRES_naive_model_lolly_sorted$Variable[order(-Output_summary_VORRES_naive_model_lolly_sorted$Estimate)]
+))
+
+
+# Create the lollipop plot
+Summary_VORRES_naive_model_lolly_plot <- ggplot(Output_summary_VORRES_naive_model_lolly_sorted, aes(x = Variable, y = Estimate)) +
+  # Lollipop sticks
+  geom_segment(aes(x = Variable, xend = Variable, y = 0, yend = Estimate), color = "black", linewidth = 1) +  
+  # Lollipop heads with size and color linked to `Sum of Weights`
+  geom_point(aes(size = `Sum of Weights`, color = `Sum of Weights`)) + 
+  # Significance text
+  geom_text(
+    aes(label = Significance), 
+    size = 5, 
+    color = "red", 
+    nudge_x = 0.4  # Adjust position based on estimate
+  ) +
+  # Horizontal line at y = 0
+  geom_hline(yintercept = 0, linetype = "solid", color = "black", linewidth = 2) +
+  # Set y-axis breaks in increments of 5
+  scale_y_continuous(
+    name = "Effect size",
+    breaks = seq(-5, max(Output_summary_VORRES_naive_model_lolly_sorted$Estimate, na.rm = TRUE), by = 5)
+  ) +
+  # Viridis color scale for Sum of Weights (linked to size as well)
+  scale_color_viridis_c(name = "Sum of Weights", option = "viridis") +
+  scale_size_continuous(name = "Sum of Weights") +
+  # Combine legends for size and color
+  guides(
+    color = guide_legend(order = 1, reverse = T),
+    size = guide_legend(order = 1, reverse = T)
+  ) +
+  # Minimal theme and axis customizations
+  theme_minimal(base_size = 14) +
+  theme(
+    panel.grid.major = element_blank(),   # Remove major grid lines
+    panel.grid.minor = element_blank(),   # Remove minor grid lines
+    axis.text.x = element_text(size = 12), # No angle for labels
+    axis.text.y = element_text(size = 12),
+    axis.title.x = element_text(size = 14),
+    axis.title.y = element_text(size = 14),
+    legend.position = "right"  # Unified legend on the right
+  ) +
+  # Labels for axes
+  labs(
+    x = "Land-use classes",
+    y = "Estimate"
+  ) +
+  # Flip the coordinates
+  coord_flip()
+
+Summary_VORRES_naive_model_lolly_plot
+
+# Save the plot without legend
+ggsave("Summary_VORRES_model_lolly_plot.pdf",
+       plot = Summary_VORRES_naive_model_lolly_plot,
+       width = 7,  # Main plot width
+       height = 5, # Height adjusted for aspect ratio
+       dpi = 600)
+
+
+
+```
+#Lollipop itraconazole
+```{r}
+str(Output_summary_ITRRES_naive_model)
+Output_summary_ITRRES_naive_model_lolly <- Output_summary_ITRRES_naive_model[-1,]
+
+
+
+Output_summary_ITRRES_naive_model_lolly$Variable <- rownames(Output_summary_ITRRES_naive_model[-1,])
+
+# Add significance labels
+Output_summary_ITRRES_naive_model_lolly$Significance <- ifelse(
+  Output_summary_ITRRES_naive_model_lolly$`Pr(>|z|)` < 0.001, "***",
+  ifelse(Output_summary_ITRRES_naive_model_lolly$`Pr(>|z|)` < 0.01, "**",
+         ifelse(Output_summary_ITRRES_naive_model_lolly$`Pr(>|z|)` < 0.05, "*", ""))
+)
+
+Output_summary_ITRRES_naive_model_lolly_sorted <- Output_summary_ITRRES_naive_model_lolly[order(-Output_summary_ITRRES_naive_model_lolly$Estimate), ]
+
+#identify large estimates for display purposes
+
+
+# Reorder Variable factor by Estimate in descending order
+Output_summary_ITRRES_naive_model_lolly_sorted$Variable <- factor(
+  Output_summary_ITRRES_naive_model_lolly_sorted$Variable,
+  levels = rev(Output_summary_ITRRES_naive_model_lolly_sorted$Variable[order(-Output_summary_ITRRES_naive_model_lolly_sorted$Estimate)]
+))
+
+
+# Create the lollipop plot
+Summary_ITRRES_naive_model_lolly_plot <- ggplot(Output_summary_ITRRES_naive_model_lolly_sorted, aes(x = Variable, y = Estimate)) +
+  # Lollipop sticks
+  geom_segment(aes(x = Variable, xend = Variable, y = 0, yend = Estimate), color = "black", linewidth = 1) +  
+  # Lollipop heads with size and color linked to `Sum of Weights`
+  geom_point(aes(size = `Sum of Weights`, color = `Sum of Weights`)) + 
+  # Significance text
+  geom_text(
+    aes(label = Significance), 
+    size = 5, 
+    color = "red", 
+    nudge_x = 0.4  # Adjust position based on estimate
+  ) +
+  # Horizontal line at y = 0
+  geom_hline(yintercept = 0, linetype = "solid", color = "black", linewidth = 2) +
+  # Set y-axis breaks in increments of 5
+  scale_y_continuous(
+    name = "Effect size",
+    breaks = seq(-5, max(Output_summary_ITRRES_naive_model_lolly_sorted$Estimate, na.rm = TRUE), by = 5)
+  ) +
+  # Viridis color scale for Sum of Weights (linked to size as well)
+  scale_color_viridis_c(name = "Sum of Weights", option = "viridis") +
+  scale_size_continuous(name = "Sum of Weights") +
+  # Combine legends for size and color
+  guides(
+    color = guide_legend(order = 1, reverse = T),
+    size = guide_legend(order = 1, reverse = T)
+  ) +
+  # Minimal theme and axis customizations
+  theme_minimal(base_size = 14) +
+  theme(
+    panel.grid.major = element_blank(),   # Remove major grid lines
+    panel.grid.minor = element_blank(),   # Remove minor grid lines
+    axis.text.x = element_text(size = 12), # No angle for labels
+    axis.text.y = element_text(size = 12),
+    axis.title.x = element_text(size = 14),
+    axis.title.y = element_text(size = 14),
+    legend.position = "right"  # Unified legend on the right
+  ) +
+  # Labels for axes
+  labs(
+    x = "Land-use classes",
+    y = "Estimate"
+  ) +
+  # Flip the coordinates
+  coord_flip()
+
+Summary_ITRRES_naive_model_lolly_plot
+
+# Save the plot without legend
+ggsave("Summary_ITRRES_model_lolly_plot.pdf",
+       plot = Summary_ITRRES_naive_model_lolly_plot,
+       width = 7,
+       height = 5,
+       dpi = 600)
+
+```

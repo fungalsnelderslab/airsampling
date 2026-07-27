@@ -1,0 +1,225 @@
+---
+title: "landuse_script1_IE"
+author: "Natalie Holman"
+date: "2026-07-20"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+
+#Load packages
+```{r}
+# List of required packages
+packages <- c("sf", "gstat", "stars", "ggplot2", "tidyverse", "terra", "tmap", "ncdf4", "raster")
+
+# Function to check, install (if needed), and load packages
+install_and_load <- function(pkg) {
+  if (!require(pkg, character.only = TRUE)) {
+    install.packages(pkg, dependencies = TRUE)
+    library(pkg, character.only = TRUE)
+  }
+}
+
+# Apply the function to each package
+lapply(packages, install_and_load)
+```
+
+
+#Load data
+```{r}
+Sporewatch360 <- read.csv("Sporewatch362.csv")
+#subset data to remove samples that were excluded
+Sporewatch360 <- Sporewatch360[Sporewatch360$Note != "Exclude",]
+#subset data to remove samples with total CFU ≤ 15
+Sporewatch360 <- Sporewatch360[Sporewatch360$Tot.CON > 15, ]
+
+# add median spore CFUs per trap
+Sporewatch360 <- Sporewatch360 %>%
+  rowwise() %>%
+  mutate(median_CFU = median(c(Tot.ITR, Tot.VOR, Tot.CON)))
+
+#Make dates out of relevant variables in df:
+##Sporewatch361$Arrived..back.on  <- as.Date(Sporewatch361$Arrived..back.on , format = "%d/%m/%Y")
+Sporewatch360$Start.Sample  <- as.Date(Sporewatch360$Start.Sample , format = "%d/%m/%Y")
+Sporewatch360$End.Sample  <- as.Date(Sporewatch360$End.Sample , format = "%d/%m/%Y")
+
+# Normalise and round median CFU counts to 28 days exposure
+Sporewatch360$Days_exposed <- as.numeric(Sporewatch360$End.Sample - Sporewatch360$Start.Sample)
+
+Sporewatch360$norm_median_CFU <-round(Sporewatch360$median_CFU/(Sporewatch360$Days_exposed/28))
+```
+
+#Make data spatial
+```{r}
+Sporewatch360_complete2 <- Sporewatch360 %>%
+  filter(!is.na(Round_long), !is.na(Round_lat))
+
+Sporewatch360spat_round2 <- st_as_sf(Sporewatch360_complete2, coords=c("Round_long", "Round_lat"), 
+                    crs=4326)
+
+# transform to Irish grid
+Sporewatch360spat_round2 <- st_transform(Sporewatch360spat_round2, crs=3035)
+
+```
+
+#Make empty grid for spatial prediction
+```{r}
+# Use HSE regions instead of Dutch provinces
+HSE_regions <- st_read("HSE_Regions.geojson")
+HSEregionsIE2 <- HSE_regions
+
+# Geographic coordinates (WGS84)
+HSEregionsIE_wgs84_2 <- st_transform(HSEregionsIE2, crs = 4326)
+
+# Irish projected coordinate system
+HSE_regions_irish2 <- st_transform(HSEregionsIE2, crs = 3035)
+
+# Bounding box of Ireland (HSE regions)
+bbox2 <- st_bbox(HSE_regions_irish2)
+
+print(bbox2)
+
+```
+#Make plot Fumigatus CFU points on a map (Figure 1A)
+```{r}
+Median_CFU_points_IE <- ggplot() +
+  geom_sf(data = HSE_regions_irish2,
+          fill = "white",
+          colour = "grey40",
+          linewidth = 0.2) +
+
+  geom_sf(
+    data = Sporewatch360spat_round2,
+    aes(colour = median_CFU),
+    size = 2
+  ) +
+
+  scale_colour_viridis_c(
+    name = "Median CFU",
+    option = "plasma"
+  ) +
+
+  labs(
+    title = "Median CFU",
+    x = NULL,
+    y = NULL
+  ) +
+
+  theme_minimal() +
+  theme(
+    panel.grid = element_blank(),
+    axis.text = element_blank(),
+    axis.ticks = element_blank(),
+    axis.title = element_blank()
+  )
+
+plot(Median_CFU_points_IE)
+
+
+ggsave(
+  filename = "Median_CFU_points_IE.tiff",
+  plot = Median_CFU_points_IE,
+  width = 6,
+  height = 8,
+  units = "in",
+  dpi = 300,
+  compression = "lzw"
+)
+```
+
+#Make plot Fumigatus ITR resistance points on a map (Figure 1B)
+```{r}
+ITR_resistance_points_IE <- ggplot() +
+  geom_sf(data = HSE_regions_irish2,
+          fill = "white",
+          colour = "grey40",
+          linewidth = 0.2) +
+
+  geom_sf(
+    data = Sporewatch360spat_round2,
+    aes(colour = RF.ITR),
+    size = 2
+  ) +
+
+  scale_colour_viridis_c(
+    name = "Itraconazole Resistance",
+    option = "plasma"
+  ) +
+
+  labs(
+    title = "Itraconazole Resistance",
+    x = NULL,
+    y = NULL
+  ) +
+
+  theme_minimal() +
+  theme(
+    panel.grid = element_blank(),
+    axis.text = element_blank(),
+    axis.ticks = element_blank(),
+    axis.title = element_blank()
+  )
+
+plot(ITR_resistance_points_IE)
+
+
+ggsave(
+  filename = "ITR_resistance_points_IE.tiff",
+  plot = ITR_resistance_points_IE,
+  width = 6,
+  height = 8,
+  units = "in",
+  dpi = 300,
+  compression = "lzw"
+)
+```
+#Make plot Fumigatus VOR resistance points on a map (Figure 1C)
+```{r}
+VOR_resistance_points_IE <- ggplot() +
+  geom_sf(data = HSE_regions_irish2,
+          fill = "white",
+          colour = "grey40",
+          linewidth = 0.2) +
+
+  geom_sf(
+    data = Sporewatch360spat_round2,
+    aes(colour = RF.VOR),
+    size = 2
+  ) +
+
+  scale_colour_viridis_c(
+    name = "Voriconazole Resistance",
+    option = "plasma"
+  ) +
+
+  labs(
+    title = "Voriconazole Resistance",
+    x = NULL,
+    y = NULL
+  ) +
+
+  theme_minimal() +
+  theme(
+    panel.grid = element_blank(),
+    axis.text = element_blank(),
+    axis.ticks = element_blank(),
+    axis.title = element_blank()
+  )
+
+plot(VOR_resistance_points_IE)
+
+ggsave(
+  filename = "VOR_resistance_points_IE.tiff",
+  plot = VOR_resistance_points_IE,
+  width = 6,
+  height = 8,
+  units = "in",
+  dpi = 300,
+  compression = "lzw"
+)
+```
+
+

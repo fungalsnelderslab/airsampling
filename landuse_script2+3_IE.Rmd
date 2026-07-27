@@ -1,0 +1,947 @@
+---
+title: "sporewatch_landuse_2+3"
+author: "Natalie Holman"
+date: "2026-07-15"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+#Load packages
+```{r}
+# List of required packages
+packages <- c("sf", "gstat", "stars", "ggplot2", "tidyverse", "terra", "tmap", "ncdf4", "raster")
+
+# Function to check, install (if needed), and load packages
+install_and_load <- function(pkg) {
+  if (!require(pkg, character.only = TRUE)) {
+    install.packages(pkg, dependencies = TRUE)
+    library(pkg, character.only = TRUE)
+  }
+}
+
+# Apply the function to each package
+lapply(packages, install_and_load)
+```
+
+#Load data
+```{r}
+Sporewatch360 <- read.csv("Sporewatch362.csv")
+#subset data to remove samples that were excluded
+Sporewatch360 <- Sporewatch360[Sporewatch360$Note != "Exclude",]
+#subset data to remove samples with total CFU ≤ 15
+Sporewatch360 <- Sporewatch360[Sporewatch360$Tot.CON > 15, ]
+
+# add median spore CFUs per trap
+Sporewatch360 <- Sporewatch360 %>%
+  rowwise() %>%
+  mutate(median_CFU = median(c(Tot.ITR, Tot.VOR, Tot.CON)))
+
+#Make dates out of relevant variables in df:
+##Sporewatch361$Arrived..back.on  <- as.Date(Sporewatch361$Arrived..back.on , format = "%d/%m/%Y")
+Sporewatch360$Start.Sample  <- as.Date(Sporewatch360$Start.Sample , format = "%d/%m/%Y")
+Sporewatch360$End.Sample  <- as.Date(Sporewatch360$End.Sample , format = "%d/%m/%Y")
+
+# Normalise and round median CFU counts to 28 days exposure
+Sporewatch360$Days_exposed <- as.numeric(Sporewatch360$End.Sample - Sporewatch360$Start.Sample)
+
+Sporewatch360$norm_median_CFU <-round(Sporewatch360$median_CFU/(Sporewatch360$Days_exposed/28))
+```
+
+#Make data spatial
+```{r}
+Sporewatch360_complete2 <- Sporewatch360 %>%
+  filter(!is.na(Round_long), !is.na(Round_lat))
+
+Sporewatch360spat_round2 <- st_as_sf(Sporewatch360_complete2, coords=c("Round_long", "Round_lat"), 
+                    crs=4326)
+
+# transform to Irish grid
+Sporewatch360spat_round2 <- st_transform(Sporewatch360spat_round2, crs=3035)
+
+```
+
+
+#Make empty grid for spatial prediction
+```{r}
+# Use HSE regions instead of Dutch provinces
+HSEregionsIE2 <- HSE_regions
+
+# Geographic coordinates (WGS84)
+HSEregionsIE_wgs84_2 <- st_transform(HSEregionsIE2, crs = 4326)
+
+# Irish projected coordinate system
+HSEregionsIE_irish2 <- st_transform(HSEregionsIE2, crs = 3035)
+
+# Bounding box of Ireland (HSE regions)
+bbox2 <- st_bbox(HSEregionsIE_irish2)
+
+print(bbox2)
+```
+
+
+#Load and clean data
+```{r}
+landuse_2 <- rast("lc-ireland.tif")
+is.factor(landuse_2)
+cats(landuse_2)
+str(freq(landuse_2))
+str(cats(landuse_2)[[1]])
+landuse_codes_2 <- as.numeric(landuse_2)
+freq(landuse_codes_2)
+setdiff(
+    freq(landuse_codes_2)$value,
+    cats(landuse_2)[[1]]$value
+)
+landuse_clean2 <- landuse_codes_2
+landuse_clean2[landuse_clean2==0] <- NA
+levels(landuse_clean2) <- cats(landuse_2)[[1]]
+
+```
+# reclassification & indicator coding of variables of interest at High definition and subsequencet agregatation in 250m raster to make the focal computation of variables through space less intense. 
+```{r}
+waterIEHD2 <- app(landuse_clean2, function(x) {ifelse(x %in% c(38,39,40,41,42,43,44,47), 
+                                             1, 
+                                             ifelse(is.na(x), NA, 0))},
+              filename= "waterIEHD2.tif", overwrite = T)
+waterIEHD2 <- rast("waterIEHD2.tif")
+
+waterIE2_300 <- aggregate(waterIEHD2, fact=3, fun="mean",
+                            filename="waterIE2_300.tif")
+waterIE2_300 <- rast("waterIE2_300.tif")
+
+
+urbanIEHD2 <- app(landuse_clean2, function(x) {ifelse(x %in% c(1,2,3,4,5,6,7,8,9,10,11), 
+                                             1, 
+                                             ifelse(is.na(x), NA, 0))},
+              filename= "urbanIEHD2.tif", overwrite = T)
+urbanIEHD2 <- rast("urbanIEHD2.tif")
+
+urbanIE2_300 <- aggregate(urbanIEHD2, fact=3, fun="mean",
+                            filename="urbanIE2_300.tif")
+urbanIE2_300 <- rast("urbanIE2_300.tif")
+
+
+agriculturalIEHD2 <- app(landuse_clean2, function(x) {ifelse(x %in% c(12,13,14,15,16,17,18,19,20,21,22), 
+                                             1, 
+                                             ifelse(is.na(x), NA, 0))},
+              filename= "agriculturalIEHD2.tif", overwrite = T)
+agriculturalIEHD2 <- rast("agriculturalIEHD2.tif")
+
+agriculturalIE2_300 <- aggregate(agriculturalIEHD2, fact=3, fun="mean",
+                            filename="agriculturalIE2_300.tif")
+agriculturalIE2_300 <- rast("agriculturalIE2_300.tif")
+
+vegetationIEHD2 <- app(landuse_clean2, function(x) {ifelse(x %in% c(23,24,25,26,27,28,29), 
+                                             1, 
+                                             ifelse(is.na(x), NA, 0))},
+              filename= "vegetationIEHD2.tif", overwrite = T)
+vegetationIEHD2 <- rast("vegetationIEHD2.tif")
+
+vegetationIE2_300 <- aggregate(vegetationIEHD2, fact=3, fun="mean",
+                            filename="vegetationIE2_300.tif")
+vegetationIE2_300 <- rast("vegetationIE2_300.tif")
+
+
+wetlandIEHD2 <- app(landuse_clean2, function(x) {ifelse(x %in% c(30,36,37), 
+                                             1, 
+                                             ifelse(is.na(x), NA, 0))},
+              filename= "wetlandIEHD2.tif", overwrite = T)
+wetlandIEHD2 <- rast("wetlandIEHD2.tif")
+
+wetlandIE2_300 <- aggregate(wetlandIEHD2, fact=3, fun="mean",
+                            filename="wetlandIE2_300.tif")
+wetlandIE2_300 <- rast("wetlandIE2_300.tif")
+
+
+baregroundIEHD2 <- app(landuse_clean2, function(x) {ifelse(x %in% c(31,32,33,34), 
+                                             1, 
+                                             ifelse(is.na(x), NA, 0))},
+              filename= "baregroundIEHD2.tif", overwrite = T)
+baregroundIEHD2 <- rast("baregroundIEHD2.tif")
+
+baregroundIE2_300 <- aggregate(baregroundIEHD2, fact=3, fun="mean",
+                            filename="baregroundIE2_300.tif")
+baregroundIE2_300 <- rast("baregroundIE2_300.tif")
+
+
+arableIEHD2 <- app(landuse_clean2, function(x) {ifelse(x %in% c(12,13,14), 
+                                             1, 
+                                             ifelse(is.na(x), NA, 0))},
+              filename= "arableIEHD2.tif", overwrite = T)
+arableIEHD2 <- rast("arableIEHD2.tif")
+
+arableIE2_300 <- aggregate(arableIEHD2, fact=3, fun="mean",
+                            filename="arableIE2_300.tif")
+arableIE2_300 <- rast("arableIE2_300.tif")
+
+
+pastureIEHD2 <- app(landuse_clean2, function(x) {ifelse(x %in% c(18), 
+                                             1, 
+                                             ifelse(is.na(x), NA, 0))},
+              filename= "pastureIEHD2.tif", overwrite = T)
+pastureIEHD2 <- rast("pastureIEHD2.tif")
+
+pastureIE2_300 <- aggregate(pastureIEHD2, fact=3, fun="mean",
+                            filename="pastureIE2_300.tif")
+pastureIE2_300 <- rast("pastureIE2_300.tif")
+
+
+orchardIEHD2 <- app(landuse_clean2, function(x) {ifelse(x %in% c(15,16,17), 
+                                             1, 
+                                             ifelse(is.na(x), NA, 0))},
+              filename= "orchardIEHD2.tif", overwrite = T)
+orchardIEHD2 <- rast("orchardIEHD2.tif")
+
+orchardIE2_300 <- aggregate(orchardIEHD2, fact=3, fun="mean",
+                            filename="orchardIE2_300.tif")
+orchardIE2_300 <- rast("orchardIE2_300.tif")
+
+
+mixedagIEHD2 <- app(landuse_clean2, function(x) {ifelse(x %in% c(20,19,21,22), 
+                                             1, 
+                                             ifelse(is.na(x), NA, 0))},
+              filename= "mixedagIEHD2.tif", overwrite = T)
+mixedagIEHD2 <- rast("mixedagIEHD2.tif")
+
+mixedagIE2_300 <- aggregate(mixedagIEHD2, fact=3, fun="mean",
+                            filename="mixedagIE2_300.tif")
+mixedagIE2_300 <- rast("mixedagIE2_300.tif")
+```
+#Set focal filter for 10k radius circle
+```{r}
+#Adapting numbers to make a 10k radius based on 300m resolution
+wndw <- matrix(rep(1, 67^2), nrow=67)
+
+wndw <- ifelse((col(wndw)-34)^2 +  (row(wndw)-34)^2 <= 33^2, 1, 0)
+
+
+# apply the focal filter
+waterIEfra2 <- focal(waterIE2_300, w=wndw, fun="mean", na.policy="omit",
+
+                      expand=TRUE, na.rm=TRUE, filename="water_fract2.tif")
+waterIEfra2 <- rast("water_fract2.tif")
+
+
+urbanIEfra2 <- focal(urbanIE2_300, w=wndw, fun="mean", na.policy="omit",
+
+                      expand=TRUE, na.rm=TRUE, filename="urban_fract2.tif")
+urbanIEfra2 <- rast("urban_fract2.tif")
+
+
+agriculturalIEfra2 <- focal(agriculturalIE2_300, w=wndw, fun="mean", na.policy="omit",
+
+                      expand=TRUE, na.rm=TRUE, filename="agricultural_fract2.tif")
+agriculturalIEfra2 <- rast("agricultural_fract2.tif")
+
+
+vegetationIEfra2 <- focal(vegetationIE2_300, w=wndw, fun="mean", na.policy="omit",
+
+                      expand=TRUE, na.rm=TRUE, filename="vegetation_fract2.tif")
+vegetationIEfra2 <- rast("vegetation_fract2.tif")
+
+
+wetlandIEfra2 <- focal(wetlandIE2_300, w=wndw, fun="mean", na.policy="omit",
+
+                      expand=TRUE, na.rm=TRUE, filename="wetland_fract2.tif")
+wetlandIEfra2 <- rast("wetland_fract2.tif")
+
+
+baregroundIEfra2 <- focal(baregroundIE2_300, w=wndw, fun="mean", na.policy="omit",
+
+                      expand=TRUE, na.rm=TRUE, filename="bareground_fract2.tif")
+baregroundIEfra2 <- rast("bareground_fract2.tif")
+
+
+arableIEfra2 <- focal(arableIE2_300, w=wndw, fun="mean", na.policy="omit",
+
+                      expand=TRUE, na.rm=TRUE, filename="arable_fract2.tif")
+arableIEfra2 <- rast("arable_fract2.tif")
+
+
+pastureIEfra2 <- focal(pastureIE2_300, w=wndw, fun="mean", na.policy="omit",
+
+                      expand=TRUE, na.rm=TRUE, filename="pasture_fract2.tif")
+pastureIEfra2 <- rast("pasture_fract2.tif")
+
+
+orchardIEfra2 <- focal(orchardIE2_300, w=wndw, fun="mean", na.policy="omit",
+
+                      expand=TRUE, na.rm=TRUE, filename="orchard_fract2.tif")
+orchardIEfra2 <- rast("orchard_fract2.tif")
+
+
+mixedagIEfra2 <- focal(mixedagIE2_300, w=wndw, fun="mean", na.policy="omit",
+
+                      expand=TRUE, na.rm=TRUE, filename="mixedag_fract2.tif")
+mixedagIEfra2 <- rast("mixedag_fract2.tif")
+
+```
+
+#Specify 10 km buffer around each fungal radar air sample location
+```{r}
+# buffer the data points @ 10 km radius
+Sporewatch360spat_focal2 <- Sporewatch360spat_round2
+datbuf_focal2 <- st_buffer(Sporewatch360spat_focal2, dist=10000)
+
+save(Sporewatch360spat_focal2,
+     file = "Sporewatch360spat_focal2.RData")
+```
+
+#Adding distance to the sea (salt water)
+```{r}
+# Load Republic of Ireland and Northern Ireland boundaries
+library(geodata)
+library(sf)
+library(terra)
+
+# Republic of Ireland boundary
+ROI_boundary2 <- geodata::gadm(
+  country = "IRL",
+  level = 0,
+  path = tempdir()
+)
+
+# UK first-level administrative regions
+UK_regions2 <- geodata::gadm(
+  country = "GBR",
+  level = 1,
+  path = tempdir()
+)
+
+# Extract Northern Ireland
+NI_boundary2 <- UK_regions2[
+  UK_regions2$NAME_1 == "Northern Ireland",
+]
+
+# Convert boundaries to sf and transform to EPSG:3035
+ROI_3035_2 <- st_transform(
+  st_as_sf(ROI_boundary2),
+  crs = 3035
+)
+
+NI_3035_2 <- st_transform(
+  st_as_sf(NI_boundary2),
+  crs = 3035
+)
+
+# Combine ROI and NI into one whole-island polygon
+Ireland_island_3035_2 <- st_union(
+  c(
+    st_geometry(ROI_3035_2),
+    st_geometry(NI_3035_2)
+  )
+)
+
+# Extract only the external coastline
+Ireland_coastline_3035_2 <- st_boundary(
+  Ireland_island_3035_2
+)
+
+# Convert the coastline to a raster using the land-use raster as template
+coastlineIE_raster2 <- rasterize(
+  vect(Ireland_coastline_3035_2),
+  landuse_clean2,
+  field = 1,
+  background = NA
+)
+
+# Calculate distance from each raster cell to the coastline
+DistanceSeaRast2 <- distance(
+  coastlineIE_raster2,
+  filename = "Distance_to_Sea_IE2.tif",
+  overwrite = TRUE
+)
+
+# Create a Republic of Ireland land mask
+ROI_mask_3035_2 <- st_make_valid(
+  st_union(st_geometry(ROI_3035_2))
+)
+
+# Keep distance values only within the Republic of Ireland
+DistanceSeaRastNA2 <- mask(
+  DistanceSeaRast2,
+  vect(ROI_mask_3035_2),
+  filename = "DistanceSeaRastNA_IE2.tif",
+  overwrite = TRUE
+)
+
+DistanceSeaRastNA2 <- rast(
+  "DistanceSeaRastNA_IE2.tif"
+)
+
+plot(DistanceSeaRastNA2)
+
+# Align the distance raster with the focal land-use rasters
+DistanceSeaRastNA_aligned2 <- resample(
+  DistanceSeaRastNA2,
+  waterIEfra2,
+  method = "bilinear",
+  filename = "DistanceSeaRastNA_aligned2.tif",
+  overwrite = TRUE
+)
+
+# Extract distance-to-sea values to sampling locations
+Sporewatch360spat_focal2$distance_sea2 <- terra::extract(
+  DistanceSeaRastNA_aligned2,
+  terra::vect(Sporewatch360spat_focal2)
+)[[2]]
+
+#Remove missing values 
+sum(is.na(Sporewatch360spat_focal2$distance_sea2))
+
+missing_distance_points2 <- Sporewatch360spat_focal2[
+  is.na(Sporewatch360spat_focal2$distance_sea2),]
+
+Sporewatch360spat_focal2 <- Sporewatch360spat_focal2[
+  !is.na(Sporewatch360spat_focal2$distance_sea2),]
+
+
+# Recreate 10 km buffers using the remaining samples
+datbuf_focal2 <- st_buffer(
+  Sporewatch360spat_focal2,
+  dist = 10000
+)
+```
+
+#Make raster with predictor variables covering Ireland
+```{r}
+Predictor_raster2 <- c(waterIEfra2, urbanIEfra2, agriculturalIEfra2, vegetationIEfra2, wetlandIEfra2, baregroundIEfra2, arableIEfra2, pastureIEfra2, orchardIEfra2, mixedagIEfra2, DistanceSeaRastNA_aligned2)
+
+
+names(Predictor_raster2) <- c("waterIEfra2", "urbanIEfra2", "agriculturalIEfra2", "vegetationIEfra2", "wetlandIEfra2", "baregroundIEfra2", "arableIEfra2", "pastureIEfra2", "orchardIEfra2", "mixedagIEfra2", "distance_sea2")
+
+Predictor_raster_IE2 <- mask(Predictor_raster2, vect(HSEregionsIE_irish2), filename="Predictor_raster_IE2.tif", overwrite = T)
+Predictor_raster_IE2 <- rast("Predictor_raster_IE2.tif")
+
+Predictor_raster_IE2_plot <- Predictor_raster_IE2
+names(Predictor_raster_IE2_plot) <- c("Water","Urban","Agricultural","Vegetation","Wetland","Bare ground","Arable","Pasture","Orchard","Mixed agriculture","Distance to sea")
+plot(Predictor_raster_IE2_plot)
+```
+
+# Extract fraction of landuse within the disks of the variables of interst (10k radius)
+```{r}
+# WARNING: these take ~2 hours to run altogether load "Schimmelradar360spat_round.RData"
+Sporewatch360spat_focal2$distance_sea2 <- extract(DistanceSeaRastNA_aligned2, Sporewatch360spat_focal2, na.rm=TRUE)[,2]
+
+Sporewatch360spat_focal2$waterIEfra2 <- extract(waterIEfra2, datbuf_focal2, fun=mean, na.rm=TRUE)[,2]
+Sporewatch360spat_focal2$urbanIEfra2 <- extract(urbanIEfra2, datbuf_focal2, fun=mean, na.rm=TRUE)[,2]
+Sporewatch360spat_focal2$agriculturalIEfra2 <- extract(agriculturalIEfra2, datbuf_focal2, fun=mean, na.rm=TRUE)[,2]
+Sporewatch360spat_focal2$vegetationIEfra2 <- extract(vegetationIEfra2, datbuf_focal2, fun=mean, na.rm=TRUE)[,2]
+Sporewatch360spat_focal2$wetlandIEfra2 <- extract(wetlandIEfra2, datbuf_focal2, fun=mean, na.rm=TRUE)[,2]
+Sporewatch360spat_focal2$baregroundIEfra2 <- extract(baregroundIEfra2, datbuf_focal2, fun=mean, na.rm=TRUE)[,2]
+Sporewatch360spat_focal2$arableIEfra2 <- extract(arableIEfra2, datbuf_focal2, fun=mean, na.rm=TRUE)[,2]
+Sporewatch360spat_focal2$pastureIEfra2 <- extract(pastureIEfra2, datbuf_focal2, fun=mean, na.rm=TRUE)[,2]
+Sporewatch360spat_focal2$orchardIEfra2 <- extract(orchardIEfra2, datbuf_focal2, fun=mean, na.rm=TRUE)[,2]
+Sporewatch360spat_focal2$mixedagIEfra2 <- extract(mixedagIEfra2, datbuf_focal2, fun=mean, na.rm=TRUE)[,2]
+
+#save(Sporewatch360spat_focal2,file =  "Sporewatch360spat_focal2.RData")
+load("Sporewatch360spat_focal2.RData")
+```
+
+#Plotting predictor raster for all 10km radius land use data extractions (Figures S20 and S21)
+```{r}
+plot(Predictor_raster_IE2[[1:10]])
+par(bg = "black", fg = "white", col.axis = "white", col.lab = "white", col.main = "white")
+plot(Predictor_raster_IE2[["orchardIEfra2"]], colNA = "black", main = "")
+plot(Predictor_raster_IE2[[c(17:21,23:28,31,64:67)]])
+plot(Predictor_raster_IE2[[64:67]])
+Urbanistation_heatmap2 <- plot(Predictor_raster_IE2[[2]], axes = FALSE, main = "Urbanization")
+
+# Export the plot to a PDF
+pdf("Urbanization_heat.pdf", width = 2.33, height = 1.66)  # Specify dimensions (in inches)
+plot(Predictor_raster_NL[[2]], axes = FALSE, main = "", legend = FALSE) # Plot without axis labels and with a title
+dev.off()  # Close the PDF device
+
+# Export the plot to a PDF
+pdf("Maize_heat.pdf", width = 2.33, height = 1.66)  # Specify dimensions (in inches)
+plot(Predictor_raster_NL[[3]], axes = FALSE, main = "", legend = FALSE) # Plot without axis labels and with a title
+dev.off()  # Close the PDF device
+
+# Export the plot to a PDF
+pdf("Bulb_heat.pdf", width = 2.33, height = 1.66)  # Specify dimensions (in inches)
+plot(Predictor_raster_NL[[4]], axes = FALSE, main = "", legend = FALSE) # Plot without axis labels and with a title
+dev.off()  # Close the PDF device
+```
+###Starting Land Use Script 3
+# Loading the required packages
+```{r}
+packages <- c(
+  "sf",          # For spatial objects
+  "glmmTMB",     # For beta-binomial models
+  "MuMIn",       # For model selection
+  "ggplot2",     # For plotting
+  "ggspatial",   # For spatial plotting
+  "tmap",        # For polygon of the Netherlands
+  "gstat",       # For geostatistical analyses
+  "MASS",        # For stepwise model selection
+  "stars",       # For converting coordinate systems
+  "tidyverse",   # For data manipulation
+  "terra",       # For making spatial raster
+  "grid",        # For gridded plots
+  "gridExtra",   # For arranging plots
+  "performance"  # For checking model VIFs
+)
+
+# Function to check, install (if needed), and load packages
+install_and_load <- function(pkg) {
+  if (!require(pkg, character.only = TRUE)) {
+    install.packages(pkg, dependencies = TRUE)
+    library(pkg, character.only = TRUE)
+  }
+}
+
+# Apply the function to each package
+lapply(packages, install_and_load)
+```
+
+#Geostatistics CFU_counts (Tables S4 and S5)
+```{r}
+predictor_data2  <- as.data.frame(Sporewatch360spat_focal2 |>sf::st_drop_geometry()|> dplyr::select("waterIEfra2", "urbanIEfra2", "vegetationIEfra2", "wetlandIEfra2", "baregroundIEfra2", "arableIEfra2", "pastureIEfra2", "orchardIEfra2", "mixedagIEfra2", "distance_sea2"))
+predictor_correlations2 <- cor(predictor_data2)
+round(predictor_correlations2, 2)
+#Highly correlated (>0.7): Urban-pasture. Retained for analysis: urban
+ 
+full_modelCFUcounts2 <- glm(norm_median_CFU ~ waterIEfra2 + urbanIEfra2 + vegetationIEfra2 + wetlandIEfra2 + baregroundIEfra2 + arableIEfra2 + orchardIEfra2 + mixedagIEfra2 + distance_sea2, family = poisson, data = as.data.frame(Sporewatch360spat_focal2))
+summary(full_modelCFUcounts2)
+# model is strongly overdispersed use negative binomial model instead
+
+full_modelCFUcounts.nb2 <- glm.nb(norm_median_CFU ~  waterIEfra2 + urbanIEfra2 + vegetationIEfra2 + wetlandIEfra2 + baregroundIEfra2 + arableIEfra2 + orchardIEfra2 + mixedagIEfra2 + distance_sea2, data = as.data.frame(Sporewatch360spat_focal2))
+summary(full_modelCFUcounts.nb2)
+
+null_modelCFUcounts.nb2 <- glm.nb(norm_median_CFU ~ 1, data = as.data.frame(Sporewatch360spat_focal2))
+summary(null_modelCFUcounts.nb2)
+
+# turn spatial object into2 dataframe
+Sporewatch360spat_focal2.df <- as.data.frame(Sporewatch360spat_focal2)
+
+# Remove rows with missing values in model variables
+Sporewatch360spat_focal2.df_complete <- Sporewatch360spat_focal2.df[
+  complete.cases(
+    Sporewatch360spat_focal2.df[, c(
+      "norm_median_CFU",
+      "waterIEfra2",
+      "urbanIEfra2",
+      "vegetationIEfra2",
+      "wetlandIEfra2",
+      "baregroundIEfra2",
+      "arableIEfra2",
+      "orchardIEfra2",
+      "mixedagIEfra2",
+      "distance_sea2"
+    )]
+  ),
+]
+
+full_modelCFUcounts.nb2_dredge <- glm.nb(norm_median_CFU ~  waterIEfra2 + urbanIEfra2 + vegetationIEfra2 + wetlandIEfra2 + baregroundIEfra2 + arableIEfra2 + orchardIEfra2 + mixedagIEfra2 + distance_sea2, data = Sporewatch360spat_focal2.df_complete, na.action = na.fail)
+summary(full_modelCFUcounts.nb2_dredge)
+
+Median_CFU_model_dredge2 <- dredge(full_modelCFUcounts.nb2_dredge, trace = 2)
+
+#All models with a deltaAIC of less than 2 relative from the model with the lowest AIC
+Selected_models_CFU2 <- get.models(Median_CFU_model_dredge2, subset = delta < 2)
+length(Selected_models_CFU2) #14 models qualify
+
+#Model averaging based on the models within 2 AIC of the best model
+averaged_CFU_model2 <- model.avg(Selected_models_CFU2)
+summary_averaged_CFU_model2 <- summary(averaged_CFU_model2)
+
+# Generate output table of averaged model model
+Sum_of_weights2 <- as.data.frame(summary_averaged_CFU_model2$sw)
+colnames(Sum_of_weights2) <- "Sum of Weights"
+Conditional_summary_averaged_CFU_model2 <- merge(summary_averaged_CFU_model2$coefmat.subset[,-2], Sum_of_weights2, by = "row.names")
+Conditional_summary_averaged_CFU_model2 <- Conditional_summary_averaged_CFU_model2[match(rownames(summary_averaged_CFU_model2$coefmat.subset[,]), Conditional_summary_averaged_CFU_model2$Row.names), ]
+Conditional_summary_averaged_CFU_model2[1,] <- c(as.character("Intercept"), summary_averaged_CFU_model2$coefmat.subset[1,-2], 1)
+
+rownames(Conditional_summary_averaged_CFU_model2) <- Conditional_summary_averaged_CFU_model2$Row.names
+Conditional_summary_averaged_CFU_model2 <- Conditional_summary_averaged_CFU_model2[,-1]
+
+
+#Turn dataframe numeric again
+Conditional_summary_averaged_CFU_model2[] <- lapply(Conditional_summary_averaged_CFU_model2, function(x) {
+  if (is.character(x)) as.numeric(x) else x
+})
+
+Output_summary_averaged_CFU_model2  <- signif(Conditional_summary_averaged_CFU_model2, digits = 3)
+
+# Check if the file already exists
+if(file.exists("Output_summary_averaged_CFU_model3.csv")) {
+  # If the file exists, remove it
+  file.remove("Output_summary_averaged_CFU_model3.csv")
+}
+write.csv(Output_summary_averaged_CFU_model2, "Output_summary_averaged_CFU_model3.csv", row.names = T, quote = F) #Table S4
+
+best_model2 <- get.models(Median_CFU_model_dredge2, subset = delta == 0)[[1]]
+summary(best_model2)
+
+best_modelCFUcounts.nb2 <- glm.nb(formula = norm_median_CFU ~ arableIEfra2 + baregroundIEfra2 + 
+    distance_sea2 + mixedagIEfra2 + orchardIEfra2 + urbanIEfra2 + 
+    wetlandIEfra2 + 1, data = Sporewatch360spat_focal2.df_complete, na.action = "na.fail")
+
+check_collinearity(best_modelCFUcounts.nb2) # Check VIFs
+
+
+Output_best_modelCFUcounts.nb2 <- as.data.frame(signif(summary(best_modelCFUcounts.nb2)$ coefficients, digits = 3))
+
+# Check if the file already exists
+if(file.exists("Output_best_modelCFUcounts3.csv")) {
+  # If the file exists, remove it
+  file.remove("Output_best_modelCFUcounts3.csv")
+}
+write.csv(Output_best_modelCFUcounts.nb2, "Output_best_modelCFUcounts3.csv", row.names = T, quote = F) # Table S5
+```
+
+#Experimental variogram of residuals of minimal AIC CFU count model 
+```{r}
+# experimental variogram log transformed data; it is recommended using GLM if 
+# data are counts but let us first check this approach, which is quite common.
+vg.NULL_medCFU2 <- variogram(resid(null_modelCFUcounts.nb2, type = "response") ~ 1, Sporewatch360spat_focal2, boundaries = 1:20 * 5e3)
+plot(vg.NULL_medCFU2, plot.numbers = T)
+
+vg.medCFU2 <- variogram(resid(best_modelCFUcounts.nb2, type = "response") ~ 1, Sporewatch360spat_focal2, boundaries = 1:20 * 5e3)
+plot(vg.medCFU2, plot.numbers = T)
+
+# Convert dist_kmance to kilometers
+vg.medCFU2$dist_km <- vg.medCFU2$dist / 1000
+vg.NULL_medCFU2$dist_km <- vg.NULL_medCFU2$dist / 1000
+
+max_range2 <- max(max(vg.medCFU2$dist_km), max(vg.NULL_medCFU2$dist_km))
+
+
+# Compute the overall range of the semi-variance values
+overall_range2 <- range(c(0, vg.medCFU2$gamma, vg.NULL_medCFU2$gamma))
+dev.off()
+# Create an empty plot with appropriate range
+plot(1, type = "n", xlim = c(0, max_range2), ylim = overall_range2,
+     xlab = "distance (km)", ylab = "Semi-variance")
+# Plot the points for the first variogram
+points(vg.medCFU2$dist_km, vg.medCFU2$gamma, col = "blue", pch = 16)
+text(vg.medCFU2$dist_km, vg.medCFU2$gamma, labels = vg.medCFU2$n, pos = 2, cex = 0.7, col = "blue")
+
+# Plot the points for the second variogram
+points(vg.NULL_medCFU2$dist_km, vg.NULL_medCFU2$gamma, col = "red", pch = 16)
+
+
+legend("bottomright", legend = c("Minimal AIC Model Residuals", "Null Model Residuals"),
+       col = c("blue", "red"), pch = 16, cex = 1,  
+       x.intersp = 1.5, y.intersp = 1.5, box.lwd = 2)
+# Save the plot as TIFF with DPI 300
+tiff("MedCFU_variogram_plot.tiff", width = 7, height = 7, units = "in", res = 300)
+dev.off()
+```
+Note on semivariogram:
+The numbers represent the number of pairwise distances per distance bin. The null model is included to visualize how the land use model reduces the residual semivariance through space. The semivariance is the variance between a subgroup of samples that are a certain distance apart, for example all samples that are 5-10 km apart. Here, residuals show evidence of weak spatial autocorrelation up to approximately 5 km distance. However more than half of the residual spatial variance occurs at distances below the shortest distance between sample pairs. Furthermore, due to our sampling strategy, there are relatively few pairwise distances between samples of less than 5 km. The independence assumption in our model is therefore reasonable. 
+
+
+#Spatial prediction based on the CFU counts model (Figure 1G) - want to reassess the hotspot
+```{r}
+Predictor_raster_IE2 <- rast("Predictor_raster_IE2.tif")
+Fumigatus_MEDCFU_RF_IE2 <- terra::predict(Predictor_raster_IE2, best_modelCFUcounts.nb2, filename = "Fumigatus_MEDCFU_RF_IE2.tif", type = "response", overwrite = T)
+
+Fumigatus_MEDCFU_RF_IE2 <- rast("Fumigatus_MEDCFU_RF_IE2.tif")
+
+Fumigatus_MEDCFU_RF_IE2_df <- as.data.frame(Fumigatus_MEDCFU_RF_IE2, xy = TRUE)
+hist(Fumigatus_MEDCFU_RF_IE2_df$lyr1)
+
+##troubleshooting 
+summary(Fumigatus_MEDCFU_RF_IE2_df$lyr1)
+quantile(
+  Fumigatus_MEDCFU_RF_IE2_df$lyr1,
+  probs = c(0, 0.01, 0.05, 0.25, 0.5, 0.75, 0.95, 0.99, 1),
+  na.rm = TRUE
+)
+plot(Fumigatus_MEDCFU_RF_IE2)
+names(Predictor_raster_IE2)
+names(coef(best_modelCFUcounts.nb2))[-1]
+
+hist(
+  Fumigatus_MEDCFU_RF_IE2_df$lyr1,
+  breaks = 50,
+  main = "Distribution of predicted median CFU",
+  xlab = "Predicted median CFU"
+)
+
+hist(
+  log1p(Fumigatus_MEDCFU_RF_IE2_df$lyr1),
+  breaks = 50,
+  main = "Distribution of predicted median CFU",
+  xlab = "log(1 + predicted median CFU)"
+)
+
+Fumigatus_MEDCFU_RF_IE2_log <- log1p(
+  Fumigatus_MEDCFU_RF_IE2
+)
+
+plot(
+  Fumigatus_MEDCFU_RF_IE2_log,
+  main = "Predicted median CFU: log(1 + prediction)"
+)
+
+summary(Fumigatus_MEDCFU_RF_IE2_df$lyr1)
+
+quantile(
+  Fumigatus_MEDCFU_RF_IE2_df$lyr1,
+  probs = c(0.90, 0.95, 0.99, 0.999, 1),
+  na.rm = TRUE
+)
+
+high_pred <- Fumigatus_MEDCFU_RF_IE2_df[
+  Fumigatus_MEDCFU_RF_IE2_df$lyr1 > 10000,
+]
+
+nrow(high_pred)
+head(high_pred)
+
+high_pred_points <- vect(
+  high_pred[, c("x", "y")],
+  geom = c("x", "y"),
+  crs = crs(Predictor_raster_IE2)
+)
+
+extreme_predictors <- terra::extract(Predictor_raster_IE2, high_pred_points)
+summary(extreme_predictors)
+
+summary(best_modelCFUcounts.nb2)
+
+plot(Fumigatus_MEDCFU_RF_IE2 > 10000)
+
+summary(Predictor_raster_IE2$distance_sea2)
+
+global(Predictor_raster_IE2$distance_sea2,
+       c("min", "max", "mean"),
+       na.rm = TRUE)
+
+formula(best_modelCFUcounts.nb2)
+
+coef(best_modelCFUcounts.nb2)
+
+names(Predictor_raster_IE2)
+names(coef(best_modelCFUcounts.nb2))[-1]
+
+all.vars(formula(best_modelCFUcounts.nb2))[-1]
+
+nlyr(Predictor_raster_IE2)
+formula(best_modelCFUcounts.nb2)
+
+plot(urbanIEfra2)
+plot(waterIEfra2)
+plot(vegetationIEfra2)
+plot(wetlandIEfra2)
+plot(arableIEfra2)
+plot(orchardIEfra2)
+plot(mixedagIEfra2)
+plot(distance_sea2)
+
+summary(Sporewatch360spat_focal2.df$distance_sea2)
+global(Predictor_raster_IE2$distance_sea2,
+       c("min", "max"),
+       na.rm = TRUE)
+
+plot(Fumigatus_MEDCFU_RF_IE2)
+plot(st_geometry(Sporewatch360spat_focal2), add = TRUE, pch = 16, cex = 0.5)
+
+sum(Fumigatus_MEDCFU_RF_IE2_df$lyr1 > 10000, na.rm = TRUE)
+sum(Fumigatus_MEDCFU_RF_IE2_df$lyr1 > 10000, na.rm = TRUE) /
+  nrow(Fumigatus_MEDCFU_RF_IE2_df)
+
+# Define meaningful breaks based on data range (27–235)
+true_breaks <- c(50, 75, 100)
+
+custom_colors <- c("white", "darkblue") 
+
+# Letter annotation
+letter_grob <- textGrob("G", x = 0.02, y = 0.98,
+                        hjust = 1, vjust = 0, 
+                        gp = gpar(fontsize = 5, fontface = "bold"))  
+
+# Create the plot
+Aspergillus_fumigatus_medCFU_IE2 <- ggplot(Fumigatus_MEDCFU_RF_IE2_df, aes(x = x, y = y, fill = lyr1)) +
+  geom_raster() +  
+  # Custom continuous color scale from white to Viridis blue
+  scale_fill_gradientn(
+    name = "Median CFU",
+    colors = custom_colors,
+    breaks = true_breaks,
+    labels = true_breaks
+  ) +
+  guides(
+    fill = guide_colorbar(
+      barwidth = unit(0.15, "cm"),  
+      barheight = unit(2, "cm"),
+      direction = "vertical",
+      reverse = FALSE  # Ensures higher values are at the top
+    )
+  ) +
+  labs(
+    title = "Median CFU",
+    x = "Easting (meters)",
+    y = "Northing (meters)"
+  ) +
+  theme(
+    plot.margin = margin(0, 0, 0, 0),
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    aspect.ratio = 1.25,  
+    plot.title = element_text(size = 5, face = "bold", hjust = 0.5),  
+    axis.title = element_blank(),  
+    axis.text = element_blank(),   
+    axis.ticks = element_blank(),
+    legend.title = element_text(size = 3.5),  
+    legend.text = element_text(size = 2.5),    
+    legend.box.margin = margin(0, 0, 0, 0),  
+    legend.spacing.y = unit(0.05, 'cm'),      
+    legend.spacing.x = unit(0.05, 'cm'),
+     panel.background = element_rect(fill = "white", color = NA),  # White panel background
+    plot.background = element_rect(fill = "white", color = NA)  # White plot background
+  ) +
+  annotation_custom(grob = letter_grob)
+
+# Display the plot
+Aspergillus_fumigatus_medCFU_IE2
+
+
+
+
+# Save the plot with extra space for legend
+ggsave("Aspergillus_fumigatus_medCFU_with_legend2.jpeg",
+       plot = Aspergillus_fumigatus_medCFU_IE2,
+       width = 1.8,  # Total width: plot + legend space
+       height = 1.5, # Height: matches plot height
+       dpi = 600)
+
+
+#save(Aspergillus_fumigatus_medCFU_IE2 , file = "Aspergillus_fumigatus_medCFU_IE2.Rdata")
+```
+#K-fold cross validation of CFU counts selected model
+```{r}
+# 5(k)-fold cross-validation
+set.seed(123) # make reproducible
+
+res <- c()
+
+
+idx <- sample(1:nrow(Sporewatch360spat_focal2.df))
+
+folds <- split(idx, rep(1:5, length.out = length(idx)))
+
+
+for(i in 1:5){
+
+ 
+
+  ids <- folds[[i]]
+
+ 
+
+  train <- as.data.frame(Sporewatch360spat_focal2.df)[-ids,]
+
+ 
+
+  test  <- as.data.frame(Sporewatch360spat_focal2.df)[ids,]
+
+ 
+
+  mdl <- glm.nb(norm_median_CFU ~ arableIEfra2 + baregroundIEfra2 + distance_sea2 + 
+    mixedagIEfra2 + orchardIEfra2 + urbanIEfra2 + wetlandIEfra2,
+
+             data = train)
+ 
+
+  prd <- predict(mdl, test, type="response")
+
+ 
+
+res <- c(res, test$norm_median_CFU - prd)
+
+ 
+
+}
+
+min(res, na.rm = TRUE) 
+max(res, na.rm = TRUE)
+
+ME    <- mean(res, na.rm = TRUE)
+
+MAE   <- mean(abs(res), na.rm = TRUE)
+
+Five_fold_RMSE_counts  <- sqrt(mean(res^2, na.rm = TRUE))
+
+ME #-1.088
+MAE #15.71
+Five_fold_RMSE_counts #24.80038
+```
+
+#K-fold cross validation of CFU counts null model
+```{r}
+# **** example with 5 folds ****
+# 5(k)-fold cross-validation
+
+set.seed(123) # make reproducible
+
+res <- c()
+
+
+idx <- sample(1:nrow(Sporewatch360spat_focal2.df))
+
+folds <- split(
+  idx,
+  rep(1:5, length.out = length(idx))
+)
+
+for(i in 1:5){
+
+ 
+
+  ids <- folds[[i]]
+
+ 
+
+  train <- as.data.frame(Sporewatch360spat_focal2.df)[-ids,]
+
+ 
+
+  test  <- as.data.frame(Sporewatch360spat_focal2.df)[ids,]
+
+ 
+
+  mdl <- glm.nb(norm_median_CFU ~ 1,
+
+             data = train)
+
+ 
+
+  prd <- predict(mdl, test, type="response")
+
+ 
+
+res <- c(res, test$norm_median_CFU - prd)
+
+ 
+
+}
+
+min(res) 
+max(res)
+
+ME    <- mean(res)
+
+MAE   <- mean(abs(res))
+
+Five_fold_RSME_NULLcounts  <- sqrt(mean(res^2))
+
+ME #0.005
+MAE #16.79
+Five_fold_RSME_NULLcounts #21.79
+```
+
+#Combining raw data and prediction plot into 1x2 grid
+```{r}
+library(gridExtra)
+Figure_medCFU_counts <- grid.arrange(Median_CFU_points_IE2, Aspergillus_fumigatus_medCFU_IE2,  nrow = 1, ncol = 2)
+
+ggsave("Figure_medCFU_counts2.pdf", plot = Figure_medCFU_counts2, width = 6, height = 2, dpi = 300)
+ggsave("Figure_medCFU_counts2.jpeg", plot = Figure_medCFU_counts2, width = 6, height = 2, dpi = 300)
+
+```

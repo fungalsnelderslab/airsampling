@@ -1,0 +1,343 @@
+---
+title: "catchingsomeair_script_IE"
+author: "Natalie Holman"
+date: "2026-07-06"
+output: html_document
+---
+#Script adapted from Catching_more_air_2024
+
+```{r setup, include=FALSE}
+#### loading the packages, makes sure to install if not already installed, along with dependencies. 
+require("AER")
+require("AICcmodavg")
+library("cmsafops")
+require("dplyr")
+require("emmeans") # may need to be reload because it can be buggy if it loads automatically
+require("ggplot2")
+require("ggpubr")
+require("lme4")
+require("MASS")
+require("multcomp")
+require("multcompView")
+require("ncdf4")
+require("rgdal")
+library("tidyr")
+require("rnaturalearth")
+require("rnaturalearthdata")
+require("raster")
+require("sf")
+require("gt")
+
+```
+
+```{r}
+csv_filename <- "rf_air_ireland_updated.csv" 
+Irelandairpilotdatafull <- read.csv(csv_filename, header=TRUE, fileEncoding = "UTF-8-BOM")
+#subset data to all samples that were taken outdoors and are not outliers with high counts that appear to have been taken next to a A. fumigatus source and thus had less accurate total counts. 
+Irelandairpilotdata <- Irelandairpilotdatafull[Irelandairpilotdatafull$Exclude != "YES", ]
+
+```
+
+#Investigating minimum CFU for analysis 
+```{r}
+# Histogram of all CFU counts
+tiff("Histogram_Total_CFU.tiff",
+     width = 8,
+     height = 6,
+     units = "in",
+     res = 300)
+
+hist(
+  Irelandairpilotdata$Total.control,
+  main = "Distribution of total CFU counts",
+  xlab = "Total CFU",
+  ylab = "Frequency",
+  col = "lightblue",
+  border = "black"
+)
+
+dev.off()
+
+
+# Histogram of CFU counts ≤40
+tiff("Histogram_Total_CFU_40.tiff",
+     width = 8,
+     height = 6,
+     units = "in",
+     res = 300)
+
+h <- hist(
+  Irelandairpilotdata$Total.control[Irelandairpilotdata$Total.control <= 40],
+  breaks = seq(0, 40, by = 5),
+  plot = FALSE
+)
+
+plot(
+  h,
+  ylim = c(0, max(h$counts) + 5),
+  main = "Distribution of total CFU counts (≤40)",
+  xlab = "Total CFU count",
+  ylab = "Frequency",
+  col = "lightblue",
+  border = "black"
+)
+
+text(
+  h$mids,
+  h$counts,
+  labels = paste0("N=", h$counts),
+  pos = 3,
+  cex = 0.8
+)
+
+dev.off()"~/land use analysis/Histogram_Total_CFU_40.tiff"
+
+
+# Number of samples with CFU > 10
+above10 <- sum(Irelandairpilotdata$Total.control > 10, na.rm = TRUE)
+cat("CFU > 10:", above10,
+    "samples\n",
+    "Excluded (≤10):", nrow(Irelandairpilotdata) - above10,
+    "samples (", round(100 * (nrow(Irelandairpilotdata) - above10) / nrow(Irelandairpilotdata), 1),
+    "%)\n\n")
+
+# Number of samples with CFU > 15
+above15 <- sum(Irelandairpilotdata$Total.control > 15, na.rm = TRUE)
+cat("CFU > 15:", above15,
+    "samples\n",
+    "Excluded (≤15):", nrow(Irelandairpilotdata) - above15,
+    "samples (", round(100 * (nrow(Irelandairpilotdata) - above15) / nrow(Irelandairpilotdata), 1),
+    "%)\n\n")
+
+# Number of samples with CFU > 25
+above25 <- sum(Irelandairpilotdata$Total.control > 25, na.rm = TRUE)
+cat("CFU > 25:", above25,
+    "samples\n",
+    "Excluded (≤25):", nrow(Irelandairpilotdata) - above25,
+    "samples (", round(100 * (nrow(Irelandairpilotdata) - above25) / nrow(Irelandairpilotdata), 1),
+    "%)\n")
+
+
+# Exclude samples with Total.control ≤ 15 CFU
+Irelandairpilotdata <- Irelandairpilotdata[
+    Irelandairpilotdata$Total.control > 15,
+]
+
+
+# Assessing exclusion of CFU <15 per region
+RegionCutoffTable <- Irelandairpilotdatafull %>%filter(Exclude != "YES") %>%
+  mutate(Passed = ifelse(Total.control > 15, "Retained", "Excluded")) %>%
+  count(HSE.Region, Passed)
+
+RegionCutoffTable %>%
+  gt() %>%
+  gtsave("Region_Cutoff_Table.png")
+```
+
+
+
+```{r}
+#Make summary table of spores sampled per region
+Sumcountsperregion <- Irelandairpilotdata %>% 
+  group_by(HSE.Region) %>% 
+  summarise(across(c(Total.ITR, RES.ITR, Total.VOR, RES.VOR), sum))
+
+DF.Sumcountsperregion <- as.data.frame(Sumcountsperregion)
+
+print(DF.Sumcountsperregion)
+
+DF.Sumcountsperregion %>%
+  gt() %>%
+  gtsave("Table_Sumcountsperregion.png")
+```
+
+```{r}
+#Make separate column with the median CFU count per trap
+
+Irelandairpilotdata_counts <- Irelandairpilotdata %>%
+  rowwise() %>%
+  mutate(median_CFU_trap = median(c(Total.ITR, Total.VOR, Total.control)))
+
+```
+
+```{r}
+#Map of sampled regions in Ireland
+
+worldmap <- ne_countries(
+  scale = "medium",
+  type = "map_units",
+  returnclass = "sf"
+)
+
+sf_use_s2(FALSE)
+
+ireland_cropped <- st_crop(
+  worldmap,
+  xmin = -11,
+  xmax = -5,
+  ymin = 51,
+  ymax = 56
+)
+
+Ireland_map <- ggplot() +
+  geom_sf(data = ireland_cropped, linewidth = 0.6) +
+  labs(x = "Longitude", y = "Latitude") +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(size = 11),
+    axis.text.y = element_text(size = 11),
+    plot.title = element_text(hjust = 0.5, face = "bold", size = 16)
+  )
+
+#add data to the map
+Sampled_regions_Ireland <- ggplot() + geom_sf(data = ireland_cropped, linewidth = 0.6) +
+  geom_point(data = Irelandairpilotdata, aes(x = Irelandairpilotdata$Long, y = Irelandairpilotdata$Lat), color = "red", shape = 16, size = 1.5) +
+  labs(x = "Longitude", y = "Latitude") + theme_minimal()+
+  theme(axis.text.x = element_text(hjust = 1, size = 11),  # Make x-axis labels bold
+        plot.title = element_text(hjust = 0.5, face = "bold", size = 16),  # Make title larger and bold
+        axis.text.y = element_text(face = "bold", size = 11))  
+
+Sampled_regions_Ireland
+
+ggsave("Fig2_Sampled_regions_Ireland2.tiff", plot = Sampled_regions_Ireland, width = 10, height = 7, dpi = 300)
+```
+
+```{r}
+#Run stats to test for regional differences in counts
+CFU_per_region_poisson <- glm(median_CFU_trap ~ HSE.Region, data = Irelandairpilotdata_counts, family = poisson())
+summary(CFU_per_region_poisson)
+
+# checking for overdispersion in Poisson regression model
+overdispersion_test <- dispersiontest(CFU_per_region_poisson)
+
+# Print the results of the over-dispersion test
+print(overdispersion_test) # The data show over-dispersion, so use a negative binomial model instead
+
+# Model is over-dispersed so run a negative binomial model instead
+CFU_per_region_nb <- glm.nb(median_CFU_trap ~ HSE.Region, data = Irelandairpilotdata_counts)
+summary(CFU_per_region_nb)
+
+# There is a significant effect of region on the median spore count so do a post hoc test. 
+##CFU_per_region_post_hoc <- emmeans(CFU_per_region_nb, pairwise ~ HSE.Region, adjust = "tukey")
+##summary(CFU_per_region_post_hoc)
+
+###
+CFU_per_region_emmeans <- emmeans(CFU_per_region_nb, ~ HSE.Region)
+pairs(CFU_per_region_emmeans, adjust = "tukey")
+# Generate contrasts for visualisation and interpretation of the data
+Contrasts_CFU_Region <- multcomp::cld(CFU_per_region_emmeans, adjust = "tukey",Letters = LETTERS)
+####
+# Generate contrasts for visualisation and interpretation of the data
+##Contrasts_CFU_Region <- multcomp::cld(CFU_per_region_post_hoc, Letter="ABCDEFG")
+rownames(Contrasts_CFU_Region)
+Contrasts_CFU_Region.df <- as.data.frame(cbind(as.vector(Contrasts_CFU_Region$HSE.Region), as.vector(Contrasts_CFU_Region$.group)))
+
+colnames(Contrasts_CFU_Region.df) <- c("HSE.Region", "Contrast")
+
+#Merge contrasts back into df for visualisation
+contrasts_counts <- merge(Irelandairpilotdata_counts, Contrasts_CFU_Region.df, by = "HSE.Region", all.x = TRUE)
+
+```
+```{r}
+#Add mean group and SE for median CFU data to the dataframe and add total traps per region - for visualisation purposes
+Irelandairpilotdata_counts_mean_se <- tapply(contrasts_counts$median_CFU_trap, contrasts_counts$HSE.Region, function(x) c(mean = mean(x), SE = sd(x) / sqrt(length(x))))
+
+Irelandairpilotdata_counts_mean_se <- as.data.frame(do.call(rbind, Irelandairpilotdata_counts_mean_se))
+Irelandairpilotdata_counts_mean_se$HSE.Region <- rownames(Irelandairpilotdata_counts_mean_se)
+rownames(Irelandairpilotdata_counts_mean_se) <- NULL
+colnames(Irelandairpilotdata_counts_mean_se) <- c("Mean", "SE", "HSE.Region")
+contrasts_counts <- merge(contrasts_counts, Irelandairpilotdata_counts_mean_se, by = "HSE.Region", all.x = TRUE)
+```
+
+
+```{r}
+#Make df of number of traps per region for use in figure
+Deltatraps_per_region <- as.data.frame(tapply(contrasts_counts$HSE.Region, contrasts_counts$HSE.Region, length))
+```
+
+```{r}
+# Visualisation of median CFUs per trap per region
+
+# Remove only rows with missing or blank HSE regions
+contrasts_counts_plot <- contrasts_counts %>%
+  filter(
+    !is.na(HSE.Region),
+    trimws(HSE.Region) != ""
+  ) %>%
+  droplevels()
+
+# Create a named vector of sample sizes:
+# names = HSE regions, values = number of traps
+region_N <- setNames(
+  Deltatraps_per_region[[1]],
+  rownames(Deltatraps_per_region)
+)
+
+# Create named axis labels so each N stays attached to the correct region
+region_labels <- setNames(
+  paste0(names(region_N), "\nN = ", region_N),
+  names(region_N)
+)
+
+CFU_count_per_region <- ggplot(
+  contrasts_counts_plot,
+  aes(x = HSE.Region, y = Mean, ymax = 110)
+) +
+  geom_bar(
+    stat = "identity",
+    position = position_dodge(width = 0.8),
+    width = 0.6,
+    fill = "lightblue"
+  ) +
+  geom_errorbar(
+    aes(ymin = Mean - SE, ymax = Mean + SE),
+    position = position_dodge(width = 0.8),
+    width = 0.2
+  ) +
+  geom_text(
+    aes(
+      y = Mean + SE + 10,
+      label = Contrast
+    ),
+    hjust = 0.6,
+    size = 4
+  ) +
+  labs(
+    x = "HSE.Region",
+    y = "Median seal CFU count"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(
+      angle = 45,
+      hjust = 1,
+      size = 11
+    ),
+    plot.title = element_text(
+      hjust = 0.5,
+      face = "bold",
+      size = 16
+    ),
+    axis.text.y = element_text(
+      face = "bold",
+      size = 11
+    )
+  ) +
+  scale_x_discrete(
+    labels = region_labels
+  )
+
+# Show plot
+CFU_count_per_region
+
+# Save figure
+ggsave(
+  "Fig3_CFU_count_per_region2.tiff",
+  plot = CFU_count_per_region,
+  width = 10,
+  height = 7,
+  dpi = 300
+)
+
+
+```
